@@ -601,6 +601,13 @@ it never falls back to direct inference and never adds attribution metadata.
 loopback, token-authenticated HTTP MCP server. Official Vibe 3.1.5 accepts
 HTTP MCP but omits its handshake capability; that exact agent identity and
 version is allowed when the capability is absent, never when explicitly false.
+Client reasoning effort is applied through ACP's `thinking` config option
+(`none` becomes `off`); omitted effort defaults to `off`. Pending tool turns
+also match that effort so a changed setting does not silently reuse the old
+one. A rolling two-minute no-output deadline bounds inference waits and is
+paused while the client executes an outstanding tool. Reply or thinking text
+resets it; cancellation and disposal clear it. `Session.watchPrompt` in the
+bridge owns this deadline, separately from tool-result expiry.
 It uses a private Vibe home
 and empty working directory, enables only client MCP tools, and refuses
 native ACP file, terminal and permission requests. Client tools are emitted

@@ -5,7 +5,7 @@ import { readFile, mkdir, writeFile, chmod } from 'node:fs/promises'
 
 const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
 const reply = (id, result) => send({ id, result })
-let server, model
+let server, model, thinking
 let prompts = 0
 const denied = new Set()
 async function mcp(method, params = {}) {
@@ -54,6 +54,7 @@ async function receive(message) {
       break
     }
     case 'session/set_config_option':
+      if (message.params.configId === 'thinking') thinking = message.params.value
       if (message.params.configId === 'model') {
         model = message.params.value
         if (model === 'config-hang') return
@@ -66,6 +67,7 @@ async function receive(message) {
       assert.equal(model, 'devstral')
       assert.equal(denied.size, 2, 'native file access and permission requests are refused')
       const text = message.params.prompt.map((p) => p.text ?? '').join('')
+      if (text.includes('expect-thinking-off')) assert.equal(thinking, 'off', 'client thinking off must reach the official harness')
       if (text.includes('hang')) {
         send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'started' } } } })
         return

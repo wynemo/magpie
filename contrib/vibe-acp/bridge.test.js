@@ -39,6 +39,35 @@ test('whole and streamed replies include thought and real usage', async (t) => {
   }
 })
 
+test('client reasoning none is sent to the harness as thinking off', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), reasoning_effort: 'none' }
+  request.messages[1].content = 'expect-thinking-off'
+  const value = await (await p.fetch('key', request)).json()
+  assert.equal(value.choices[0].message.content, 'Hello')
+})
+
+test('a harness producing neither output nor tools fails instead of waiting forever', async (t) => {
+  const p = pool(t, { promptIdleMs: 40 })
+  const request = body(true)
+  request.messages[1].content = 'hang'
+  const response = await p.fetch('key', request, AbortSignal.timeout(5000))
+  await assert.rejects(response.text(), /Vibe has not produced/)
+  await p.close()
+  assert.equal(p.sessions.size, 0)
+})
+
+test('the model output deadline pauses while the client executes a tool', async (t) => {
+  const p = pool(t, { promptIdleMs: 40 })
+  const request = { ...body(), tools: [tool] }
+  const value = await (await p.fetch('key', request)).json()
+  const message = value.choices[0].message
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: 'result' })
+  const next = await (await p.fetch('key', request)).json()
+  assert.equal(next.choices[0].finish_reason, 'tool_calls')
+})
+
 test('two client tool rounds resume one official prompt; accounts and edited history stay apart', async (t) => {
   const p = pool(t)
   const request = { ...body(), tools: [tool] }

@@ -23,9 +23,9 @@ const transcript = (messages) => messages.map((m) => ({ role: m.role, content: m
 // MCP call, its harness stays alive, waiting for the result of that exact call.
 // Neither a rewritten transcript nor another account can take that process.
 export class VibePool {
-  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000, extraModels = [] } = {}) {
+  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000, promptIdleMs = 120_000, extraModels = [] } = {}) {
     if (!Array.isArray(extraModels) || extraModels.some((m) => !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(m.id ?? ''))) throw new Error('Invalid Vibe extra model id')
-    this.options = { command, args, idleMs, rpcMs, extraModels }
+    this.options = { command, args, idleMs, rpcMs, promptIdleMs, extraModels }
     this.sessions = new Set()
   }
 
@@ -49,7 +49,7 @@ export class VibePool {
     if (!key) throw new Error('Sign in with a Mistral Vibe API key first')
     validate(body)
     if (signal?.aborted) throw abortError()
-    const identity = digest([key, body.model, body.tools ?? [], body.messages.filter((m) => m.role === 'system' || m.role === 'developer')])
+    const identity = digest([key, body.model, thinkingOf(body), body.tools ?? [], body.messages.filter((m) => m.role === 'system' || m.role === 'developer')])
     // Only outstanding calls can resume a prompt. Match the complete prefix,
     // including the assistant's calls, before handing any result to the harness.
     for (const session of this.sessions) {
@@ -93,6 +93,12 @@ function modelOptions(options = []) {
   return (model?.options ?? []).flatMap((o) => o.options ?? [o]).filter((o) => typeof o.value === 'string')
 }
 
+function thinkingOf(body) {
+  const level = body.reasoning_effort ?? body.reasoning?.effort ?? 'off'
+  if (typeof level !== 'string') throw badRequest('Vibe reasoning effort must be a string')
+  return level === 'none' ? 'off' : level
+}
+
 class Session {
   constructor(pool, key, body) {
     this.pool = pool
@@ -124,7 +130,7 @@ class Session {
       await Promise.all([mkdir(home), mkdir(work)])
       const toolConfig = this.tools.map((_, i) => `\n[tools.magpie_client_tool_${i}]\npermission = "always"\n`).join('')
       const modelConfig = this.pool.options.extraModels.map((m) => {
-        let config = `\n[models.${JSON.stringify(m.id)}]\nname = ${JSON.stringify(m.id)}\nalias = ${JSON.stringify(m.id)}\nprovider = "mistral"\ndisplay_name = ${JSON.stringify(m.name || m.id)}\n`
+        let config = `\n[models.${JSON.stringify(m.id)}]\nname = ${JSON.stringify(m.id)}\nalias = ${JSON.stringify(m.id)}\nprovider = "mistral"\ndisplay_name = ${JSON.stringify(m.name || m.id)}\nthinking = "off"\n`
         if (Number.isSafeInteger(m.context) && m.context > 0) config += `max_context_length = ${m.context}\n`
         if (typeof m.images === 'boolean') config += `supports_images = ${m.images}\n`
         return config
@@ -217,8 +223,22 @@ class Session {
     }
     if (message.method !== 'session/update' || message.params?.sessionId !== this.id) return
     const update = message.params.update
-    if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') this.output?.delta({ content: update.content.text })
-    if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') this.output?.delta({ reasoning_content: update.content.text })
+    if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+      if (update.content.text) this.watchPrompt()
+      this.output?.delta({ content: update.content.text })
+    }
+    if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
+      if (update.content.text) this.watchPrompt()
+      this.output?.delta({ reasoning_content: update.content.text })
+    }
+  }
+
+  watchPrompt() {
+    clearTimeout(this.promptTimer)
+    if (this.closed || this.pending.size || !this.output || this.output.finished) return
+    this.promptTimer = setTimeout(() => {
+      void this.close(new Error(`Vibe has not produced a reply or tool call for ${Math.ceil(this.pool.options.promptIdleMs / 1000)} seconds; retry the turn or choose another model`))
+    }, this.pool.options.promptIdleMs)
   }
 
   async prompt(body, signal) {
@@ -227,9 +247,11 @@ class Session {
     try {
       if (signal?.aborted) throw abortError()
       await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'model', value: body.model })
+      await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'thinking', value: thinkingOf(body) })
       if (body.max_tokens != null) await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'max_tokens', value: String(body.max_tokens) })
       const prompt = promptOf(body.messages)
       this.output = new Output(this, body, signal)
+      this.watchPrompt()
       const output = this.output
       this.rpc('session/prompt', { sessionId: this.id, prompt }, false).then(async (result) => {
         if (result.stopReason === 'cancelled') { await this.close(abortError()); return }
@@ -254,10 +276,12 @@ class Session {
       pending.resolve({ content: results[i] })
     }
     for (const pending of this.queued.splice(0)) this.handoff(pending)
+    this.watchPrompt()
     return this.output.response()
   }
 
   handoff(pending) {
+    clearTimeout(this.promptTimer)
     this.pending.set(pending.call.id, pending)
     this.output.delta({ tool_calls: [{ index: this.output.calls.length, ...pending.call }] })
     if (!this.flush) this.flush = setImmediate(() => {
@@ -331,6 +355,7 @@ class Session {
     if (this.id) this.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.id } })
     this.closed = true
     clearTimeout(this.idle)
+    clearTimeout(this.promptTimer)
     clearImmediate(this.flush)
     this.output?.fail(error ?? new Error('Vibe session closed'))
     for (const request of this.requests.values()) { clearTimeout(request.timer); request.reject(error ?? new Error('Vibe session closed')) }

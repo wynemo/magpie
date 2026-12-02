@@ -54,6 +54,9 @@ policy and Mistral's request permissions still apply.
   conversation as context. The harness retains its own instructions and
   policies; this does not offer identical system-role or sampling semantics
   to a raw model API. `max_tokens` is passed to ACP's config option.
+  `reasoning_effort` (or `reasoning.effort`) is passed to ACP's thinking
+  option, with `none` mapped to `off`. Omitted effort defaults to `off`,
+  including for explicitly configured additional models.
 - Official Vibe 3.1.5 omits `mcpCapabilities` from its ACP handshake despite
   supporting HTTP MCP. The adapter permits that exact known version and
   identity; an explicit `http: false` is still refused.
@@ -70,6 +73,10 @@ policy and Mistral's request permissions still apply.
   on the requesting client's side, under that client's permissions.
 - Images require inline base64 data URLs; remote URLs are refused. Automatic
   or disabled tool choice is supported; forced tool choice is refused.
+- A prompt that produces no reply text, thinking text or client tool call
+  for two minutes fails explicitly and its harness is stopped. This deadline
+  resets on output and pauses while the client executes a tool; the separate
+  five-minute tool-result deadline still applies.
 - Cancellation terminates the harness process tree and removes its private
   files. A tool turn expires after five minutes without results. An expired
   turn, changed history, unavailable executable or refused model is an
