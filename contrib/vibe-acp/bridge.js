@@ -14,10 +14,24 @@ const digest = (value) => createHash('sha256').update(JSON.stringify(value, (_, 
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 })
 const abortError = () => new DOMException('Request cancelled', 'AbortError')
 const MAX_BYTES = 16 * 1024 * 1024
-const transcript = (messages) => messages.map((m) => ({ role: m.role, content: m.content ?? '',
-  ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c) => ({ id: c.id, type: c.type, function: c.function })) } : {}),
+// Pi re-encodes assistant text as blocks and parses/re-serializes arguments.
+// Match the content, not those equivalent wire representations.
+const textContent = (content) => Array.isArray(content) && content.every((p) => p.type === 'text' && typeof p.text === 'string')
+  ? content.map((p) => p.text).join('') : content ?? ''
+const argumentsOf = (args) => { try { return JSON.parse(args) } catch { return args } }
+const transcript = (messages) => messages.map((m) => ({ role: m.role, content: textContent(m.content),
+  ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c) => ({ id: c.id, type: c.type,
+    function: { name: c.function.name, arguments: argumentsOf(c.function.arguments) } })) } : {}),
   ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
 }))
+
+// Chat Completions tool messages cannot carry images in Pi. It sends their
+// bytes in a user message after the results, with this fixed label.
+const toolImages = (m) => m.role === 'user' && Array.isArray(m.content)
+  && m.content.some((p) => p.type === 'image_url')
+  && m.content.every((p) => p.type === 'image_url' || (p.type === 'text' && p.text === 'Attached image(s) from tool result:'))
+const toolTail = (tail) => tail.length > 0 && tail.some((m) => m.role === 'tool')
+  && tail.every((m) => m.role === 'tool' || toolImages(m))
 
 // Harness execution ends at the client tool boundary. Continuation tickets
 // bind returned results to the exact account and transcript, without keeping
@@ -36,11 +50,17 @@ export class VibePool {
     this.sessions.add(session)
     try {
       const offered = await session.start(signal)
-      return Object.fromEntries(offered.map((m) => [m.value, {
-        id: m.value, name: m.name || m.value,
-        api: { npm: '@ai-sdk/openai-compatible', url: 'https://vibe-acp.invalid/v1' },
-        tool_call: true,
-      }]))
+      return Object.fromEntries(offered.map((m) => {
+        const configured = this.options.extraModels.find((extra) => extra.id === m.value)
+        return [m.value, {
+          id: m.value, name: m.name || m.value,
+          api: { npm: '@ai-sdk/openai-compatible', url: 'https://vibe-acp.invalid/v1' },
+          tool_call: true,
+          ...(typeof configured?.images === 'boolean' ? {
+            capabilities: { input: { text: true, image: configured.images } },
+          } : {}),
+        }]
+      }))
     } finally {
       await session.close()
     }
@@ -50,15 +70,16 @@ export class VibePool {
     if (!key) throw new Error('Sign in with a Mistral Vibe API key first')
     validate(body)
     if (signal?.aborted) throw abortError()
-    const identity = digest([key, body.model, thinkingOf(body), body.tools ?? [], body.messages.filter((m) => m.role === 'system' || m.role === 'developer')])
+    const identity = digest([key, body.model, thinkingOf(body), body.tools ?? [], transcript(body.messages.filter((m) => m.role === 'system' || m.role === 'developer'))])
     let resumed = false
     // Match every outstanding call before replaying the returned client results.
     for (const session of this.continuations) {
       if (session.identity !== identity) continue
       if (digest(transcript(body.messages.slice(0, session.prefix.length))) !== digest(transcript(session.prefix))) continue
       const tail = body.messages.slice(session.prefix.length)
-      if (!tail.length || tail.some((m) => m.role !== 'tool' || !session.pending.has(m.tool_call_id))) continue
-      const ids = tail.map((m) => m.tool_call_id)
+      if (!toolTail(tail)) continue
+      const ids = tail.filter((m) => m.role === 'tool').map((m) => m.tool_call_id)
+      if (ids.some((id) => !session.pending.has(id))) continue
       if (new Set(ids).size !== ids.length || ids.length !== session.pending.size) throw badRequest('Return every outstanding Vibe tool result once')
       clearTimeout(session.timer)
       this.continuations.delete(session)
@@ -67,7 +88,11 @@ export class VibePool {
       break
     }
     // A lost or expired MCP turn cannot be continued by inventing a new one.
-    if (!resumed && body.messages.at(-1)?.role === 'tool') throw badRequest('Vibe tool session expired or its history changed; retry the turn before the tool call')
+    const lastCall = body.messages.findLastIndex((m) => m.role === 'assistant')
+    if (!resumed && (body.messages.at(-1)?.role === 'tool'
+      || (body.messages[lastCall]?.tool_calls?.length && toolTail(body.messages.slice(lastCall + 1))))) {
+      throw badRequest('Vibe tool session expired or its history changed; retry the turn before the tool call')
+    }
     const session = new Session(this, key, body)
     session.identity = identity
     this.sessions.add(session)

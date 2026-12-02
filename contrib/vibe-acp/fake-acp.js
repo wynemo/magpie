@@ -7,6 +7,7 @@ const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ..
 const reply = (id, result) => send({ id, result })
 let server, model, thinking, mode, remoteTool
 let prompts = 0
+let offered = ['devstral']
 const denied = new Set()
 async function mcp(method, params = {}) {
   const response = await fetch(server.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...Object.fromEntries(server.headers.map((h) => [h.name, h.value])) }, body: JSON.stringify({ jsonrpc: '2.0', id: Math.random(), method, params }) })
@@ -52,7 +53,8 @@ async function receive(message) {
       }
       send({ id: 'native-read', method: 'fs/read_text_file', params: { sessionId: 'fixture-session', path: '/not-allowed' } })
       send({ id: 'native-permission', method: 'session/request_permission', params: { sessionId: 'fixture-session', options: [] } })
-      reply(message.id, { sessionId: 'fixture-session', configOptions: [{ id: 'model', category: 'model', options: [{ value: 'devstral', name: 'Devstral' }] }] })
+      offered = [...new Set(['devstral', ...[...config.matchAll(/^\[models\."([^"]+)"\]$/gm)].map((m) => m[1])])]
+      reply(message.id, { sessionId: 'fixture-session', configOptions: [{ id: 'model', category: 'model', options: offered.map((value) => ({ value })) }] })
       break
     }
     case 'session/set_config_option':
@@ -61,16 +63,24 @@ async function receive(message) {
       if (message.params.configId === 'model') {
         model = message.params.value
         if (model === 'config-hang') return
-        if (model !== 'devstral') { send({ id: message.id, error: { code: -32602, message: 'Model not offered' } }); break }
+        if (!offered.includes(model)) { send({ id: message.id, error: { code: -32602, message: 'Model not offered' } }); break }
       }
       reply(message.id, { configOptions: [] })
       break
     case 'session/prompt': {
       assert.equal(++prompts, 1, 'one prompt runs per harness process')
-      assert.equal(model, 'devstral')
+      assert.ok(offered.includes(model))
       if (process.argv.includes('--require-yolo')) assert.equal(mode, 'auto-approve', 'client tools require the ACP equivalent of --yolo')
       assert.equal(denied.size, 2, 'native file access and permission requests are refused')
       const text = message.params.prompt.map((p) => p.text ?? '').join('')
+      if (text.includes('expect-inline-images')) {
+        const images = message.params.prompt.filter((p) => p.type === 'image')
+        assert.ok(images.length, 'image bytes must reach ACP, including after a client tool result')
+        for (const image of images) {
+          assert.equal(image.mimeType, 'image/png')
+          assert.equal(image.data, 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRXsAAAAASUVORK5CYII=')
+        }
+      }
       if (server) assert.match(text, /Read -> client_Read_0/)
       if (text.includes('expect-thinking-off')) assert.equal(thinking, 'off', 'client thinking off must reach the official harness')
       if (text.includes('hang')) {
@@ -80,6 +90,9 @@ async function receive(message) {
       const previous = [...text.matchAll(/<tool>\n([\s\S]*?)\n<\/tool>/g)].map((m) => m[1])
       let answer = 'Hello' + (previous.length ? ':' + previous.join(':') : '')
       if (server) {
+        if (text.includes('pi-reencoded')) send({ method: 'session/update', params: { sessionId: 'fixture-session', update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "I'll read the screenshot now.\n\n" },
+        } } })
         const total = text.includes('parallel') ? 3 : 2
         const remaining = Array.from({ length: total - previous.length }, (_, i) => i + previous.length)
         if (remaining.length && process.argv.includes('--native-tools')) {

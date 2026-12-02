@@ -12,12 +12,85 @@ function pool(t, options = {}) {
 }
 const body = (stream = false) => ({ model: 'devstral', messages: [{ role: 'system', content: 'Be concise' }, { role: 'user', content: 'Hello' }], stream })
 const tool = { type: 'function', function: { name: 'Read', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }
+const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRXsAAAAASUVORK5CYII=' } }
 
 test('discovers only harness models and releases the process', async (t) => {
   const p = pool(t)
   const models = await p.models('key')
   assert.deepEqual(Object.keys(models), ['devstral'])
   assert.equal(p.sessions.size, 0)
+})
+
+test('configured vision support reaches the model list; unknown support stays unknown', async (t) => {
+  const p = pool(t, { extraModels: [
+    { id: 'vision', images: true }, { id: 'text-only', images: false },
+  ] })
+  const models = await p.models('key')
+  assert.deepEqual(models.vision.capabilities.input, { text: true, image: true })
+  assert.deepEqual(models['text-only'].capabilities.input, { text: true, image: false })
+  assert.equal(models.devstral.capabilities?.input?.image, undefined)
+})
+
+test('inline user images survive streamed and whole turns and client tool continuation', async (t) => {
+  for (const stream of [false, true]) {
+    const p = pool(t)
+    const request = { ...body(stream), tools: [tool] }
+    request.messages[1].content = [{ type: 'text', text: 'expect-inline-images' }, image]
+    const response = await p.fetch('key', request)
+    const message = stream
+      ? { role: 'assistant', content: null, tool_calls: (await response.text()).split('\n').filter((s) => s.startsWith('data: {')).flatMap((s) => JSON.parse(s.slice(6)).choices[0].delta.tool_calls ?? []).map(({ index, ...call }) => call) }
+      : (await response.json()).choices[0].message
+    assert.equal(message.tool_calls.length, 1)
+    request.stream = false
+    request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: 'result' })
+    assert.equal((await (await p.fetch('key', request)).json()).choices[0].finish_reason, 'tool_calls')
+  }
+})
+
+test('images returned by the client Read tool reach the fresh ACP harness', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  const message = (await (await p.fetch('key', request)).json()).choices[0].message
+  request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id,
+    content: [{ type: 'text', text: 'expect-inline-images' }, image] })
+  assert.equal((await (await p.fetch('key', request)).json()).choices[0].finish_reason, 'tool_calls')
+})
+
+test('Pi text blocks, reserialized arguments and separate tool images resume the same ticket', async (t) => {
+  for (const attachImages of [false, true]) {
+    const p = pool(t)
+    const request = { ...body(), tools: [tool] }
+    request.messages[1].content = 'pi-reencoded'
+    const message = (await (await p.fetch('key', request)).json()).choices[0].message
+    assert.equal(typeof message.content, 'string')
+    message.content = [{ type: 'text', text: message.content }]
+    for (const call of message.tool_calls) call.function.arguments = JSON.stringify(JSON.parse(call.function.arguments), null, 2)
+    request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: attachImages ? 'expect-inline-images' : 'result' })
+    if (attachImages) request.messages.push({ role: 'user', content: [{ type: 'text', text: 'Attached image(s) from tool result:' }, image] })
+    await assert.rejects(p.fetch('other-key', request), /expired or its history changed/)
+    const edited = structuredClone(request)
+    edited.messages[2].content[0].text = 'Changed assistant reply'
+    await assert.rejects(p.fetch('key', edited), /expired or its history changed/)
+    assert.equal(p.continuations.size, 1)
+    assert.equal((await (await p.fetch('key', request)).json()).choices[0].finish_reason, 'tool_calls')
+    assert.equal(p.continuations.size, 1, 'the old ticket was consumed and replaced by the next tool call')
+  }
+})
+
+test('Pi tool-image continuations cannot bypass expired tickets or omit parallel results', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  request.messages[1].content = 'parallel'
+  const message = (await (await p.fetch('key', request)).json()).choices[0].message
+  request.messages.push(message, ...message.tool_calls.map((c) => ({ role: 'tool', tool_call_id: c.id, content: 'result' })),
+    { role: 'user', content: [image] })
+  if (message.tool_calls.length > 1) {
+    const missing = structuredClone(request)
+    missing.messages.splice(-2, 1)
+    await assert.rejects(p.fetch('key', missing), /every outstanding/)
+  }
+  await p.close()
+  await assert.rejects(p.fetch('key', request), /expired/)
 })
 
 test('whole and streamed replies include thought and real usage', async (t) => {

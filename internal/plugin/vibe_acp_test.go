@@ -48,12 +48,21 @@ func TestVibeACPProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps, err := Providers(ctx)
-	if err != nil || len(ps) != 1 || len(ps[0].Models) != 1 || ps[0].Models[0].ID != "devstral" {
+	if err != nil || len(ps) != 1 || len(ps[0].Models) != 3 {
 		t.Fatalf("ACP models through host: %+v %v", ps, err)
+	}
+	for _, m := range ps[0].Models {
+		if m.ID == "devstral" {
+			if m.ImageSaid {
+				t.Fatalf("unknown vision support became known: %+v", m)
+			}
+		} else if !m.Image || !m.ImageSaid {
+			t.Fatalf("configured vision support lost through host: %+v", m)
+		}
 	}
 	res, err := Fetch(ctx, FetchRequest{Provider: "vibe-acp", Model: "devstral", NPM: "@ai-sdk/openai-compatible",
 		URL: "https://vibe-acp.invalid/v1/chat/completions", Method: "POST",
-		Body: []byte(`{"model":"devstral","stream":true,"messages":[{"role":"user","content":"Hello"}]}`)})
+		Body: []byte(`{"model":"devstral","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"expect-inline-images"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRXsAAAAASUVORK5CYII="}}]}]}`)})
 	if err != nil {
 		t.Fatal(err)
 	}

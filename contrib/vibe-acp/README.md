@@ -9,6 +9,8 @@ the separate API allowance from 2026-12-01.
 The bridge is tested with an offline ACP fixture and a real signed-in Vibe
 3.1.5 harness on macOS. Model discovery, short completions and a client tool
 call/result round trip through the running gateway succeeded.
+GLM-5.3-Flash and DeepSeek V4.1 Flash also read a real screenshot both inline
+and after a client read result replayed in Pi's Chat Completions format.
 Before/after billing readings have **not** been verified.
 
 ## Setup
@@ -82,6 +84,9 @@ policy and Mistral's request permissions still apply.
   outstanding tool result once and preserve the history.
   JSON object member order is ignored when matching the transcript and tool
   definitions, since gateway protocol conversion can reorder those fields.
+  Pi's equivalent text strings/text blocks and reserialized function arguments
+  also match. Its separate user message carrying tool-result images continues
+  the same ticket; it does not start a new turn or leave the old ticket behind.
 - Native file and terminal tools are excluded with an explicit tool
   allowlist. A private temporary `VIBE_HOME`, home and empty working folder
   prevent reading or editing the user's normal Vibe/project configuration.
@@ -89,6 +94,11 @@ policy and Mistral's request permissions still apply.
   on the requesting client's side, under that client's permissions.
 - Images require inline base64 data URLs; remote URLs are refused. Automatic
   or disabled tool choice is supported; forced tool choice is refused.
+  Models configured with `images` in `models.json` advertise that capability
+  to clients, so vision models can receive attachments and image tool results.
+  After updating an existing installation, refresh the provider's models and
+  reconnect the client to regenerate its model configuration. Models whose
+  image support is unspecified remain unknown.
 - A prompt that produces no reply text, thinking text or client tool call
   for two minutes fails explicitly and its harness is stopped. This deadline
   resets on output. No harness remains running during client execution;

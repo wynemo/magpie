@@ -596,6 +596,11 @@ are registered in the private harness config before discovery; they are
 served only when that harness advertises them. An unavailable harness or
 an unsupported model fails the request;
 it never falls back to direct inference and never adds attribution metadata.
+`VibePool.models` carries each configured model's explicit `images` boolean
+into `capabilities.input.image`, which the host and agent model configuration
+use to allow attachments and image tool results. An unspecified capability
+stays unknown. Inline images in user messages and tool results are replayed
+as ACP image blocks by `contentOf`; remote image URLs are refused.
 
 [`bridge.js`](../../contrib/vibe-acp/bridge.js) owns the ACP process and a
 loopback, token-authenticated HTTP MCP server. A session with client tools
@@ -634,6 +639,12 @@ harness startup and transcript processing at every tool step. Parallel calls
 received before handoff are batched; subsequent calls can be requested after
 replay. JSON object-member order is ignored for the match, since
 gateway conversion reorders fields; values and array order must match.
+Text-only content blocks match their concatenated text string, and function
+arguments match their parsed JSON values, since Pi re-encodes both when
+returning tool results. Pi's image-only user trailer (optionally labelled
+`Attached image(s) from tool result:`) belongs to the same tool-result tail.
+It consumes the existing ticket and still requires every result exactly once;
+it cannot bypass account/history checks or replay an expired ticket.
 Expired or rewritten tool turns fail explicitly. A
 completed turn closes the process; a later conversation turn replays the
 provided transcript as ACP prompt context. This is an adapter to a harness,
@@ -650,6 +661,10 @@ continuations, native read-intent forwarding, account/history isolation and proc
 harness on macOS also listed its models, answered short completions (including
 GLM-5.3-Flash and DeepSeek V4.1 Flash), and completed an MCP tool call/result
 round trip through the running gateway. GLM-5.3-Flash and DeepSeek V4.1 Flash
+also read a real screenshot inline and through a client read-result continuation
+with Pi's text-block encoding, reserialized arguments and separate image trailer.
+The installed Pi `convertMessages` serializer also resumed a fixture tool turn.
+GLM-5.3-Flash and DeepSeek V4.1 Flash
 also resumed after actual 65-second client shell commands through that gateway
 (90 and 111 seconds total, respectively). A transport-timeout-only candidate
 failed this long wait, motivating cancellation and transcript replay. This
