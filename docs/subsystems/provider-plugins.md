@@ -604,6 +604,12 @@ of Vibe's `--yolo`. The tools have distinct `client_<name>_<index>` MCP aliases;
 `promptOf` maps the client's original names to them so native `read_file` or
 `bash` builtins, which remain denied, do not shadow client tools. Replies to
 the client retain its original function names and execution stays with it.
+`clientCallOf` also recognizes ACP tool-intent notifications for native bash,
+read, write and single-edit operations. When a matching client function and
+schema exist, it forwards the intent as a client call and cancels the harness,
+rather than letting the model surface the native builtin's policy denial.
+Native execution remains disabled. Unsupported operations and replace-all
+edits without client support are not forwarded.
 Official Vibe 3.1.5 accepts
 HTTP MCP but omits its handshake capability; that exact agent identity and
 version is allowed when the capability is absent, never when explicitly false.
@@ -611,15 +617,22 @@ Client reasoning effort is applied through ACP's `thinking` config option
 (`none` becomes `off`); omitted effort defaults to `off`. Pending tool turns
 also match that effort so a changed setting does not silently reuse the old
 one. A rolling two-minute no-output deadline bounds inference waits and is
-paused while the client executes an outstanding tool. Reply or thinking text
+inactive while the client executes an outstanding tool. Reply or thinking text
 resets it; cancellation and disposal clear it. `Session.watchPrompt` in the
 bridge owns this deadline, separately from tool-result expiry.
 It uses a private Vibe home
 and empty working directory, enables only client MCP tools, and refuses
 native ACP file, terminal and permission requests. Client tools are emitted
-as Chat Completions `tool_calls`. The same prompt waits for the client's
-tool results; continuation requires the same account, model, tools and
-transcript prefix. JSON object-member order is ignored for the match, since
+as Chat Completions `tool_calls`. At handoff the prompt is cancelled and its
+process and private files removed. A continuation ticket retains the call ids
+and transcript prefix for thirty minutes, without a live executor. Returned
+results start a fresh harness with the complete transcript; continuation
+requires the same account, model, tools and transcript prefix. This avoids
+Vibe 3.1.5's independent sixty-second programmatic execution budget, which
+still expires pending tools after increasing the MCP timeout. The tradeoff is
+harness startup and transcript processing at every tool step. Parallel calls
+received before handoff are batched; subsequent calls can be requested after
+replay. JSON object-member order is ignored for the match, since
 gateway conversion reorders fields; values and array order must match.
 Expired or rewritten tool turns fail explicitly. A
 completed turn closes the process; a later conversation turn replays the
@@ -628,13 +641,18 @@ not an API sampler: the harness retains its own system instructions and
 policies. Forced tool choice is refused. Stream cancellation sends ACP
 cancel, terminates the process tree and removes the private directory, making
 Vibe's immutable package directories writable without following symlinks;
-abandoned tool turns expire after five minutes.
+abandoned continuation tickets expire after thirty minutes.
 
 Offline verification: `node --test contrib/vibe-acp/bridge.test.js` exercises
 real subprocesses and loopback MCP. The fixture checks the handshake identity,
 private config, model selection, streamed and whole replies, repeated tool
-continuations, account/history isolation and process cleanup. A real signed-in Vibe 3.1.5
+continuations, native read-intent forwarding, account/history isolation and process cleanup. A real signed-in Vibe 3.1.5
 harness on macOS also listed its models, answered short completions (including
 GLM-5.3-Flash and DeepSeek V4.1 Flash), and completed an MCP tool call/result
-round trip through the running gateway. Before/after billing readings have
+round trip through the running gateway. GLM-5.3-Flash and DeepSeek V4.1 Flash
+also resumed after actual 65-second client shell commands through that gateway
+(90 and 111 seconds total, respectively). A transport-timeout-only candidate
+failed this long wait, motivating cancellation and transcript replay. This
+validates controlled file/shell bridging, not the user's full SuperAlpha task.
+Before/after billing readings have
 not been verified.

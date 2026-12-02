@@ -65,11 +65,21 @@ policy and Mistral's request permissions still apply.
   Pi still owns execution and its own approvals. Tools receive explicit
   `client_<name>_<index>` MCP aliases, with a name mapping in the prompt,
   so names such as `read_file` and `bash` resolve to client tools rather
-  than Vibe's disabled same-named native builtins.
+  than Vibe's disabled same-named native builtins. If the model nevertheless
+  requests native `bash`, read, write or single-edit operations, ACP's declared
+  tool intent is mapped to the corresponding client function and schema.
+  The harness is cancelled at handoff; it never executes that native operation.
+  Unsupported operations and replace-all edits without client support stay
+  unavailable.
 - Client function tools are served to Vibe over token-authenticated loopback
   HTTP MCP. Calls return as `tool_calls`; client results continue the same
-  running ACP prompt. Parallel calls may be delivered over successive client
-  steps. Return every outstanding tool result once and preserve the history.
+  conversation. At each client tool boundary the harness is cancelled and
+  removed; only a thirty-minute continuation ticket remains. Returned results
+  start a fresh harness with the complete transcript. This avoids Vibe 3.1.5's
+  separate sixty-second programmatic execution budget, which applies even
+  when the MCP timeout is increased. Parallel calls discovered before handoff
+  are batched; remaining calls can be requested on later steps. Return every
+  outstanding tool result once and preserve the history.
   JSON object member order is ignored when matching the transcript and tool
   definitions, since gateway protocol conversion can reorder those fields.
 - Native file and terminal tools are excluded with an explicit tool
@@ -81,15 +91,16 @@ policy and Mistral's request permissions still apply.
   or disabled tool choice is supported; forced tool choice is refused.
 - A prompt that produces no reply text, thinking text or client tool call
   for two minutes fails explicitly and its harness is stopped. This deadline
-  resets on output and pauses while the client executes a tool; the separate
-  five-minute tool-result deadline still applies.
+  resets on output. No harness remains running during client execution;
+  the separate thirty-minute continuation deadline still applies.
 - Cancellation terminates the harness process tree and removes its private
-  files. A tool turn expires after five minutes without results. An expired
+  files. A tool turn expires after thirty minutes without results. An expired
   turn, changed history, unavailable executable or refused model is an
   explicit error, with no direct API fallback.
 - Sessions waiting for tool results are in memory: restarting the plugin host
-  loses them. Retry from before the outstanding tool call. Completed history
-  is replayed on the next turn; durable ACP session restoration is not included.
+  loses them. Retry from before the outstanding tool call. Transcript replay
+  after each tool step adds model context processing and startup overhead;
+  durable ACP session restoration is not included.
 - The subprocess and MCP tests run on macOS. Windows process-tree cleanup and
   Linux behavior require real-platform validation.
 

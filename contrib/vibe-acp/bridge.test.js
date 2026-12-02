@@ -57,18 +57,20 @@ test('a harness producing neither output nor tools fails instead of waiting fore
   assert.equal(p.sessions.size, 0)
 })
 
-test('the model output deadline pauses while the client executes a tool', async (t) => {
+test('no Vibe executor remains active while the client executes a tool', async (t) => {
   const p = pool(t, { promptIdleMs: 40 })
   const request = { ...body(), tools: [tool] }
   const value = await (await p.fetch('key', request)).json()
   const message = value.choices[0].message
-  await new Promise((resolve) => setTimeout(resolve, 120))
+  await Promise.all([...p.continuations].map((ticket) => ticket.stopped))
+  assert.equal(p.sessions.size, 0, 'no timed Vibe executor remains while the client works')
+  assert.equal(p.continuations.size, 1)
   request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: 'result' })
   const next = await (await p.fetch('key', request)).json()
   assert.equal(next.choices[0].finish_reason, 'tool_calls')
 })
 
-test('two client tool rounds resume one official prompt; accounts and edited history stay apart', async (t) => {
+test('client tool results replay in a fresh harness; accounts and edited history stay apart', async (t) => {
   const p = pool(t)
   const request = { ...body(), tools: [tool] }
   for (let i = 0; i < 2; i++) {
@@ -127,6 +129,15 @@ test('client MCP tools run under the official ACP auto-approve policy', async (t
   const p = pool(t, { args: [fileURLToPath(new URL('./fake-acp.js', import.meta.url)), '--require-yolo'] })
   const value = await (await p.fetch('key', { ...body(), tools: [tool] })).json()
   assert.equal(value.choices[0].finish_reason, 'tool_calls')
+})
+
+test('native read intent is forwarded to the client instead of denied or executed locally', async (t) => {
+  const p = pool(t, { args: [fileURLToPath(new URL('./fake-acp.js', import.meta.url)), '--native-tools'] })
+  const request = { ...body(), tools: [tool] }
+  const value = await (await p.fetch('key', request)).json()
+  const call = value.choices[0].message.tool_calls[0]
+  assert.equal(call.function.name, 'Read')
+  assert.deepEqual(JSON.parse(call.function.arguments), { path: 'file-0' })
 })
 
 test('gateway JSON field order does not expire a pending client tool turn', async (t) => {

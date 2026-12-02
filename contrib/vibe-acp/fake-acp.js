@@ -66,7 +66,7 @@ async function receive(message) {
       reply(message.id, { configOptions: [] })
       break
     case 'session/prompt': {
-      assert.equal(++prompts, 1, 'tool results must resume the same prompt')
+      assert.equal(++prompts, 1, 'one prompt runs per harness process')
       assert.equal(model, 'devstral')
       if (process.argv.includes('--require-yolo')) assert.equal(mode, 'auto-approve', 'client tools require the ACP equivalent of --yolo')
       assert.equal(denied.size, 2, 'native file access and permission requests are refused')
@@ -77,17 +77,20 @@ async function receive(message) {
         send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'started' } } } })
         return
       }
-      let answer = 'Hello'
+      const previous = [...text.matchAll(/<tool>\n([\s\S]*?)\n<\/tool>/g)].map((m) => m[1])
+      let answer = 'Hello' + (previous.length ? ':' + previous.join(':') : '')
       if (server) {
-        if (text.includes('parallel')) {
-          const results = await Promise.all([0, 1, 2].map((i) => mcp('tools/call', { name: remoteTool, arguments: { path: `file-${i}` } })))
-          answer += ':' + results.map((r) => r.content[0].text).join(':')
-        } else {
-          for (let i = 0; i < 2; i++) {
-            const result = await mcp('tools/call', { name: remoteTool, arguments: { path: `file-${i}` } })
-            answer += ':' + result.content[0].text
-          }
+        const total = text.includes('parallel') ? 3 : 2
+        const remaining = Array.from({ length: total - previous.length }, (_, i) => i + previous.length)
+        if (remaining.length && process.argv.includes('--native-tools')) {
+          send({ method: 'session/update', params: { sessionId: 'fixture-session', update: {
+            sessionUpdate: 'tool_call', toolCallId: 'native-file-read', title: 'Read file', kind: 'read', status: 'pending',
+            rawInput: { file_path: `file-${remaining[0]}`, offset: null, limit: 2000 }, _meta: { tool_name: 'read_file' },
+          } } })
+          return
         }
+        if (text.includes('parallel')) await Promise.all(remaining.map((i) => mcp('tools/call', { name: remoteTool, arguments: { path: `file-${i}` } })))
+        else if (remaining.length) await mcp('tools/call', { name: remoteTool, arguments: { path: `file-${remaining[0]}` } })
       }
       send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking' } } } })
       send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer } } } })

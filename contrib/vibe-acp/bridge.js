@@ -19,14 +19,15 @@ const transcript = (messages) => messages.map((m) => ({ role: m.role, content: m
   ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
 }))
 
-// A fresh harness handles a completed transcript. While a client executes an
-// MCP call, its harness stays alive, waiting for the result of that exact call.
-// Neither a rewritten transcript nor another account can take that process.
+// Harness execution ends at the client tool boundary. Continuation tickets
+// bind returned results to the exact account and transcript, without keeping
+// Vibe's time-limited programmatic executor alive while the client works.
 export class VibePool {
-  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000, promptIdleMs = 120_000, extraModels = [] } = {}) {
+  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 1_800_000, rpcMs = 30_000, promptIdleMs = 120_000, extraModels = [] } = {}) {
     if (!Array.isArray(extraModels) || extraModels.some((m) => !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(m.id ?? ''))) throw new Error('Invalid Vibe extra model id')
     this.options = { command, args, idleMs, rpcMs, promptIdleMs, extraModels }
     this.sessions = new Set()
+    this.continuations = new Set()
   }
 
   async models(key, signal) {
@@ -50,19 +51,23 @@ export class VibePool {
     validate(body)
     if (signal?.aborted) throw abortError()
     const identity = digest([key, body.model, thinkingOf(body), body.tools ?? [], body.messages.filter((m) => m.role === 'system' || m.role === 'developer')])
-    // Only outstanding calls can resume a prompt. Match the complete prefix,
-    // including the assistant's calls, before handing any result to the harness.
-    for (const session of this.sessions) {
-      if (session.closed || session.identity !== identity || !session.pending.size) continue
+    let resumed = false
+    // Match every outstanding call before replaying the returned client results.
+    for (const session of this.continuations) {
+      if (session.identity !== identity) continue
       if (digest(transcript(body.messages.slice(0, session.prefix.length))) !== digest(transcript(session.prefix))) continue
       const tail = body.messages.slice(session.prefix.length)
       if (!tail.length || tail.some((m) => m.role !== 'tool' || !session.pending.has(m.tool_call_id))) continue
       const ids = tail.map((m) => m.tool_call_id)
       if (new Set(ids).size !== ids.length || ids.length !== session.pending.size) throw badRequest('Return every outstanding Vibe tool result once')
-      return session.resume(body, tail, signal)
+      clearTimeout(session.timer)
+      this.continuations.delete(session)
+      await session.stopped
+      resumed = true
+      break
     }
     // A lost or expired MCP turn cannot be continued by inventing a new one.
-    if (body.messages.at(-1)?.role === 'tool') throw badRequest('Vibe tool session expired or its history changed; retry the turn before the tool call')
+    if (!resumed && body.messages.at(-1)?.role === 'tool') throw badRequest('Vibe tool session expired or its history changed; retry the turn before the tool call')
     const session = new Session(this, key, body)
     session.identity = identity
     this.sessions.add(session)
@@ -76,6 +81,8 @@ export class VibePool {
   }
 
   async close() {
+    for (const ticket of this.continuations) clearTimeout(ticket.timer)
+    this.continuations.clear()
     await Promise.all([...this.sessions].map((s) => s.close()))
   }
 }
@@ -95,6 +102,27 @@ function modelOptions(options = []) {
 
 const toolName = (tool, index) => `client_${tool.function.name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40)}_${index}`
 
+function clientCallOf(update, tools) {
+  const native = update._meta?.tool_name
+  const aliases = { bash: ['bash'], read_file: ['read_file', 'read'], write_file: ['write_file', 'write'], edit: ['edit'] }
+  if (!Object.hasOwn(aliases, native) || !update.rawInput || typeof update.rawInput !== 'object') return
+  const tool = tools.find((t) => aliases[native].includes(t.function.name.toLowerCase()))
+  if (!tool) return
+  const properties = tool.function.parameters?.properties ?? {}
+  const input = update.rawInput
+  const args = {}
+  const mapping = { file_path: ['file_path', 'path'], old_string: ['old_string', 'oldText'], new_string: ['new_string', 'newText'] }
+  // Pi's edit replaces one occurrence. Never silently turn replace-all into it.
+  if (input.replace_all && !properties.replace_all) return
+  if (input.changes) return
+  for (const [name, value] of Object.entries(input)) {
+    const target = (mapping[name] ?? [name]).find((key) => Object.hasOwn(properties, key))
+    if (target && value != null) args[target] = value
+  }
+  if ((tool.function.parameters?.required ?? []).some((name) => !Object.hasOwn(args, name))) return
+  return { id: 'call_' + randomUUID().replaceAll('-', ''), type: 'function', function: { name: tool.function.name, arguments: JSON.stringify(args) } }
+}
+
 function thinkingOf(body) {
   const level = body.reasoning_effort ?? body.reasoning?.effort ?? 'off'
   if (typeof level !== 'string') throw badRequest('Vibe reasoning effort must be a string')
@@ -107,9 +135,9 @@ class Session {
     this.key = key
     this.body = body
     this.pending = new Map()
-    this.queued = []
     this.requests = new Map()
     this.nextID = 0
+    this.nativeCalls = new Set()
     this.token = randomUUID()
     this.tools = body.tool_choice === 'none' ? [] : (body.tools ?? [])
     this.toolNames = this.tools.map(toolName)
@@ -142,7 +170,6 @@ class Session {
         if (typeof m.images === 'boolean') config += `supports_images = ${m.images}\n`
         return config
       }).join('')
-      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + approvalConfig + toolConfig + modelConfig, { mode: 0o600 })
       if (this.closed || this.startAborted) throw abortError()
       this.server = createServer((req, res) => { void this.mcp(req, res) })
       await new Promise((resolve, reject) => {
@@ -150,6 +177,7 @@ class Session {
         this.server.listen(0, '127.0.0.1', resolve)
       })
       if (this.closed || this.startAborted) throw abortError()
+      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + approvalConfig + toolConfig + modelConfig, { mode: 0o600 })
       const { command, args } = this.pool.options
       this.child = spawn(command, args, {
         cwd: work, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
@@ -230,6 +258,16 @@ class Session {
     }
     if (message.method !== 'session/update' || message.params?.sessionId !== this.id) return
     const update = message.params.update
+    // Vibe can choose a native builtin despite the MCP alias instructions.
+    // Forward its declared intent to the matching client tool before ending
+    // this harness. Native execution remains disabled; Pi owns the operation.
+    if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+      const call = clientCallOf(update, this.tools)
+      if (call && this.output && !this.output.finished && !this.nativeCalls.has(update.toolCallId)) {
+        this.nativeCalls.add(update.toolCallId)
+        this.handoff({ call, resolve() {}, reject() {} })
+      }
+    }
     if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
       if (update.content.text) this.watchPrompt()
       this.output?.delta({ content: update.content.text })
@@ -273,21 +311,6 @@ class Session {
     }
   }
 
-  resume(body, tail, signal) {
-    const results = tail.map((message) => contentOf(message.content))
-    clearTimeout(this.idle)
-    this.prefix = body.messages
-    this.output = new Output(this, body, signal)
-    for (const [i, message] of tail.entries()) {
-      const pending = this.pending.get(message.tool_call_id)
-      this.pending.delete(message.tool_call_id)
-      pending.resolve({ content: results[i] })
-    }
-    for (const pending of this.queued.splice(0)) this.handoff(pending)
-    this.watchPrompt()
-    return this.output.response()
-  }
-
   handoff(pending) {
     clearTimeout(this.promptTimer)
     this.pending.set(pending.call.id, pending)
@@ -297,8 +320,14 @@ class Session {
       const output = this.output
       this.prefix = [...this.prefix, { role: 'assistant', content: output.text || null, tool_calls: output.calls }]
       output.finish('tool_calls')
-      this.idle = setTimeout(() => { void this.close(new Error('Vibe tool result timed out')) }, this.pool.options.idleMs)
-      this.idle.unref?.()
+      const ticket = { identity: this.identity, prefix: this.prefix, pending: new Set(this.pending.keys()) }
+      ticket.timer = setTimeout(() => { this.pool.continuations.delete(ticket) }, this.pool.options.idleMs)
+      ticket.timer.unref?.()
+      this.pool.continuations.add(ticket)
+      // The official programmatic executor has its own 60-second budget,
+      // independent of the MCP transport timeout. Cancel it at handoff; replay
+      // the transcript only after the requesting client supplies the results.
+      ticket.stopped = this.close()
     })
   }
 
@@ -332,10 +361,7 @@ class Session {
           const call = { id, type: 'function', function: { name: tool.function.name, arguments: JSON.stringify(message.params.arguments ?? {}) } }
           const promise = new Promise((resolve, reject) => {
             const pending = { call, resolve, reject }
-            // Parallel MCP calls that arrive after the response was returned
-            // wait for the next client step rather than disappearing.
-            if (this.output.finished) this.queued.push(pending)
-            else this.handoff(pending)
+            this.handoff(pending)
           })
           result = await promise
           break
@@ -362,7 +388,6 @@ class Session {
     // Cancel through ACP before ending the process; no fallback to the API.
     if (this.id) this.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.id } })
     this.closed = true
-    clearTimeout(this.idle)
     clearTimeout(this.promptTimer)
     clearImmediate(this.flush)
     this.output?.fail(error ?? new Error('Vibe session closed'))
@@ -370,7 +395,6 @@ class Session {
     this.requests.clear()
     for (const pending of this.pending.values()) pending.reject(error ?? new Error('Vibe session closed'))
     this.pending.clear()
-    for (const pending of this.queued.splice(0)) pending.reject(error ?? new Error('Vibe session closed'))
     this.lines?.close()
     if (this.server) { this.server.closeAllConnections(); this.server.close() }
     if (this.child) {
@@ -466,7 +490,7 @@ class Output {
     if (this.controller) {
       this.controller.enqueue(this.encoder.encode('data: [DONE]\n\n'))
       this.controller.close()
-      // A tool result still needs the RPC reader after the response is drained.
+      // Keep the RPC pipe flowing until handoff cancellation finishes.
       this.session.child?.stdout.resume()
     }
     this.resolve({ id: this.id, object: 'chat.completion', model: this.body.model,
