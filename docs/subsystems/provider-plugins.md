@@ -591,16 +591,24 @@ loads through the ordinary OpenCode plugin host. Its own provider id is
 `vibe-acp`; no existing direct Mistral provider or key is moved automatically.
 It requires an installed official `vibe-acp` executable and a Vibe key added
 to the plugin. Its model list comes only from the harness's ACP model config
-options. An unavailable harness or an unsupported model fails the request;
+options. The optional models declared in [`models.json`](../../contrib/vibe-acp/models.json)
+are registered in the private harness config before discovery; they are
+served only when that harness advertises them. An unavailable harness or
+an unsupported model fails the request;
 it never falls back to direct inference and never adds attribution metadata.
 
 [`bridge.js`](../../contrib/vibe-acp/bridge.js) owns the ACP process and a
-loopback, token-authenticated HTTP MCP server. It uses a private Vibe home
+loopback, token-authenticated HTTP MCP server. Official Vibe 3.1.5 accepts
+HTTP MCP but omits its handshake capability; that exact agent identity and
+version is allowed when the capability is absent, never when explicitly false.
+It uses a private Vibe home
 and empty working directory, enables only client MCP tools, and refuses
 native ACP file, terminal and permission requests. Client tools are emitted
 as Chat Completions `tool_calls`. The same prompt waits for the client's
 tool results; continuation requires the same account, model, tools and
-transcript prefix. Expired or rewritten tool turns fail explicitly. A
+transcript prefix. JSON object-member order is ignored for the match, since
+gateway conversion reorders fields; values and array order must match.
+Expired or rewritten tool turns fail explicitly. A
 completed turn closes the process; a later conversation turn replays the
 provided transcript as ACP prompt context. This is an adapter to a harness,
 not an API sampler: the harness retains its own system instructions and
@@ -613,6 +621,7 @@ Offline verification: `node --test contrib/vibe-acp/bridge.test.js` exercises
 real subprocesses and loopback MCP. The fixture checks the handshake identity,
 private config, model selection, streamed and whole replies, repeated tool
 continuations, account/history isolation and process cleanup. A real signed-in Vibe 3.1.5
-harness on macOS also listed its models and answered a short completion
-through the running gateway. Tool continuations remain covered by the offline
-fixture; before/after billing readings have not been verified.
+harness on macOS also listed its models, answered short completions (including
+GLM-5.3-Flash and DeepSeek V4.1 Flash), and completed an MCP tool call/result
+round trip through the running gateway. Before/after billing readings have
+not been verified.

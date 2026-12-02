@@ -1,0 +1,16 @@
+{
+  "models": [
+    {
+      "id": "zai-glm-5-3-flash",
+      "name": "GLM-5.3-Flash",
+      "context": 1048576,
+      "images": true
+    },
+    {
+      "id": "deepseek-v4-1-flash-1017",
+      "name": "DeepSeek V4.1 Flash",
+      "context": 1048576,
+      "images": true
+    }
+  ]
+}

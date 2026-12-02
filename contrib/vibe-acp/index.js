@@ -1,9 +1,11 @@
 import { VibePool } from './bridge.js'
+import { readFile } from 'node:fs/promises'
 
 // Only the official harness makes inference requests. This plugin identifies
 // itself in ACP and never adds Mistral attribution metadata to an API request.
 export default async function VibeACP() {
-  const pool = new VibePool()
+  const extraModels = JSON.parse(await readFile(new URL('./models.json', import.meta.url), 'utf8')).models
+  const pool = new VibePool({ extraModels })
   return {
     config: async (cfg) => {
       cfg.provider ??= {}

@@ -7,7 +7,10 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const packageInfo = { name: 'magpie-vibe-acp', version: '0.1.0' }
-const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+// Gateway protocol conversion can reorder object members. Match their values,
+// not the insertion order a particular JSON encoder happened to choose.
+const digest = (value) => createHash('sha256').update(JSON.stringify(value, (_, v) =>
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v)).digest('hex')
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 })
 const abortError = () => new DOMException('Request cancelled', 'AbortError')
 const MAX_BYTES = 16 * 1024 * 1024
@@ -20,8 +23,9 @@ const transcript = (messages) => messages.map((m) => ({ role: m.role, content: m
 // MCP call, its harness stays alive, waiting for the result of that exact call.
 // Neither a rewritten transcript nor another account can take that process.
 export class VibePool {
-  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000 } = {}) {
-    this.options = { command, args, idleMs, rpcMs }
+  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000, extraModels = [] } = {}) {
+    if (!Array.isArray(extraModels) || extraModels.some((m) => !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(m.id ?? ''))) throw new Error('Invalid Vibe extra model id')
+    this.options = { command, args, idleMs, rpcMs, extraModels }
     this.sessions = new Set()
   }
 
@@ -119,7 +123,13 @@ class Session {
       const work = join(this.dir, 'work')
       await Promise.all([mkdir(home), mkdir(work)])
       const toolConfig = this.tools.map((_, i) => `\n[tools.magpie_client_tool_${i}]\npermission = "always"\n`).join('')
-      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + toolConfig, { mode: 0o600 })
+      const modelConfig = this.pool.options.extraModels.map((m) => {
+        let config = `\n[models.${JSON.stringify(m.id)}]\nname = ${JSON.stringify(m.id)}\nalias = ${JSON.stringify(m.id)}\nprovider = "mistral"\ndisplay_name = ${JSON.stringify(m.name || m.id)}\n`
+        if (Number.isSafeInteger(m.context) && m.context > 0) config += `max_context_length = ${m.context}\n`
+        if (typeof m.images === 'boolean') config += `supports_images = ${m.images}\n`
+        return config
+      }).join('')
+      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + toolConfig + modelConfig, { mode: 0o600 })
       if (this.closed || this.startAborted) throw abortError()
       this.server = createServer((req, res) => { void this.mcp(req, res) })
       await new Promise((resolve, reject) => {
@@ -149,7 +159,11 @@ class Session {
         clientCapabilities: {},
       })
       if (init.protocolVersion !== 1) throw new Error('vibe-acp does not support ACP version 1')
-      if (this.tools.length && !init.agentCapabilities?.mcpCapabilities?.http) throw new Error('Update Mistral Vibe: ACP HTTP MCP support is required for client tools')
+      const http = init.agentCapabilities?.mcpCapabilities?.http
+      // Official Vibe 3.1.5 accepts HttpMcpServer in session/new but
+      // omits mcpCapabilities in initialize (verified against its source).
+      const omittedVibeHTTP = http == null && init.agentInfo?.name === '@mistralai/mistral-vibe' && init.agentInfo?.version === '3.1.5'
+      if (this.tools.length && http !== true && !omittedVibeHTTP) throw new Error('Update Mistral Vibe: ACP HTTP MCP support is required for client tools')
       const created = await this.rpc('session/new', {
         cwd: work,
         mcpServers: this.tools.length ? [{ type: 'http', name: 'magpie_client',

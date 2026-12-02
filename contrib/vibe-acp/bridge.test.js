@@ -86,6 +86,29 @@ test('expired client tool calls cannot silently replay or fall back to API', asy
   await assert.rejects(p.fetch('key', request), /expired/)
 })
 
+test('official Vibe 3.1.5 accepts HTTP MCP despite omitting its capability', async (t) => {
+  const p = pool(t, { args: [fileURLToPath(new URL('./fake-acp.js', import.meta.url)), '--omitted-mcp-capability'] })
+  const response = await p.fetch('key', { ...body(), tools: [tool] })
+  const value = await response.json()
+  assert.equal(value.choices[0].finish_reason, 'tool_calls')
+  assert.equal(value.choices[0].message.tool_calls[0].function.name, 'Read')
+})
+
+test('gateway JSON field order does not expire a pending client tool turn', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  for (let i = 0; i < 2; i++) {
+    const value = await (await p.fetch('key', request)).json()
+    const message = value.choices[0].message
+    for (const call of message.tool_calls) call.function = { arguments: call.function.arguments, name: call.function.name }
+    if (message.content === null) delete message.content
+    request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: `result-${i}` })
+    request.tools = request.tools.map((t) => ({ function: { parameters: t.function.parameters, description: t.function.description, name: t.function.name }, type: 'function' }))
+  }
+  const value = await (await p.fetch('key', request)).json()
+  assert.equal(value.choices[0].message.content, 'Hello:result-0:result-1')
+})
+
 test('parallel MCP calls survive across client steps', async (t) => {
   const p = pool(t)
   const request = { ...body(), tools: [tool] }

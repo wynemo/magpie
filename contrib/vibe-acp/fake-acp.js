@@ -23,7 +23,9 @@ async function receive(message) {
     case 'initialize':
       assert.equal(message.params.clientInfo.name, 'magpie-vibe-acp')
       assert.deepEqual(message.params.clientCapabilities, {})
-      reply(message.id, { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } })
+      reply(message.id, { protocolVersion: 1,
+        agentInfo: { name: '@mistralai/mistral-vibe', version: '3.1.5' },
+        agentCapabilities: process.argv.includes('--omitted-mcp-capability') ? {} : { mcpCapabilities: { http: true } } })
       break
     case 'session/new': {
       assert.equal(message.params.cwd, process.cwd())
