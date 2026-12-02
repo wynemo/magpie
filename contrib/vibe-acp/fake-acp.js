@@ -1,0 +1,86 @@
+// Offline ACP fixture. It makes HTTP requests only to the bridge's loopback MCP.
+import assert from 'node:assert/strict'
+import { createInterface } from 'node:readline'
+import { readFile } from 'node:fs/promises'
+
+const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
+const reply = (id, result) => send({ id, result })
+let server, model
+let prompts = 0
+const denied = new Set()
+async function mcp(method, params = {}) {
+  const response = await fetch(server.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...Object.fromEntries(server.headers.map((h) => [h.name, h.value])) }, body: JSON.stringify({ jsonrpc: '2.0', id: Math.random(), method, params }) })
+  assert.equal(response.status, 200)
+  return (await response.json()).result
+}
+async function receive(message) {
+  if (!message.method) {
+    if (message.id === 'native-read') { assert.equal(message.error.code, -32601); denied.add('read') }
+    if (message.id === 'native-permission') { assert.equal(message.result.outcome.outcome, 'cancelled'); denied.add('permission') }
+    return
+  }
+  switch (message.method) {
+    case 'initialize':
+      assert.equal(message.params.clientInfo.name, 'magpie-vibe-acp')
+      assert.deepEqual(message.params.clientCapabilities, {})
+      reply(message.id, { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } })
+      break
+    case 'session/new': {
+      assert.equal(message.params.cwd, process.cwd())
+      assert.notEqual(process.env.HOME, process.env.REAL_HOME_FOR_TEST)
+      const config = await readFile(process.env.VIBE_HOME + '/config.toml', 'utf8')
+      assert.match(config, /enabled_tools = \["magpie_client_\*"\]/)
+      assert.match(config, /outside_workdir = "deny"/)
+      if (message.params.mcpServers.length) assert.match(config, /\[tools.magpie_client_tool_0\]\npermission = "always"/)
+      assert.ok(process.env.MISTRAL_API_KEY)
+      server = message.params.mcpServers[0]
+      if (server) {
+        const init = await mcp('initialize')
+        assert.ok(init.capabilities.tools)
+        const list = await mcp('tools/list')
+        assert.equal(list.tools[0].name, 'tool_0')
+      }
+      send({ id: 'native-read', method: 'fs/read_text_file', params: { sessionId: 'fixture-session', path: '/not-allowed' } })
+      send({ id: 'native-permission', method: 'session/request_permission', params: { sessionId: 'fixture-session', options: [] } })
+      reply(message.id, { sessionId: 'fixture-session', configOptions: [{ id: 'model', category: 'model', options: [{ value: 'devstral', name: 'Devstral' }] }] })
+      break
+    }
+    case 'session/set_config_option':
+      if (message.params.configId === 'model') {
+        model = message.params.value
+        if (model === 'config-hang') return
+        if (model !== 'devstral') { send({ id: message.id, error: { code: -32602, message: 'Model not offered' } }); break }
+      }
+      reply(message.id, { configOptions: [] })
+      break
+    case 'session/prompt': {
+      assert.equal(++prompts, 1, 'tool results must resume the same prompt')
+      assert.equal(model, 'devstral')
+      assert.equal(denied.size, 2, 'native file access and permission requests are refused')
+      const text = message.params.prompt.map((p) => p.text ?? '').join('')
+      if (text.includes('hang')) {
+        send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'started' } } } })
+        return
+      }
+      let answer = 'Hello'
+      if (server) {
+        if (text.includes('parallel')) {
+          const results = await Promise.all([0, 1, 2].map((i) => mcp('tools/call', { name: 'tool_0', arguments: { path: `file-${i}` } })))
+          answer += ':' + results.map((r) => r.content[0].text).join(':')
+        } else {
+          for (let i = 0; i < 2; i++) {
+            const result = await mcp('tools/call', { name: 'tool_0', arguments: { path: `file-${i}` } })
+            answer += ':' + result.content[0].text
+          }
+        }
+      }
+      send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking' } } } })
+      send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer } } } })
+      reply(message.id, { stopReason: 'end_turn', usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15, cachedReadTokens: 2 } })
+      break
+    }
+    case 'session/cancel': break
+    default: throw new Error('Unexpected method ' + message.method)
+  }
+}
+createInterface({ input: process.stdin }).on('line', (line) => { void receive(JSON.parse(line)).catch((error) => { process.stderr.write(String(error)); process.exit(1) }) })

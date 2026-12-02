@@ -1,0 +1,78 @@
+# Mistral Vibe over ACP (#7727)
+
+This opt-in OpenCode provider plugin runs Mistral's **official `vibe-acp`
+executable**. It does not send inference requests to Mistral's REST API or
+add `metadata.call_source`. [Mistral's billing policy](https://docs.mistral.ai/admin/billing-usage/subscriptions) assigns usage through its own
+harness (including ACP) to Vibe's allowance; direct Magpie API calls spend
+the separate API allowance from 2026-12-01.
+
+The bridge is implemented and tested with an offline ACP fixture. A real
+signed-in Vibe run and before/after billing readings have **not** been verified.
+Use a separate test account to establish compatibility before relying on it.
+
+## Setup
+
+1. Install [Mistral Vibe](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides)
+   with its official instructions. `vibe-acp` must be on the gateway process's
+   PATH. Alternatively set `VIBE_ACP_COMMAND` to its absolute executable path
+   before starting Magpie. This is an executable path, not a shell command.
+2. Install the plugin from this checkout (substitute your checkout path):
+
+   ```sh
+   magpie plugin add /absolute/path/to/magpie/contrib/vibe-acp/index.js
+   ```
+
+3. On Providers, sign in to **Mistral Vibe (ACP)** with the Vibe API key from
+   your Mistral account. This is separate from the direct Mistral provider.
+   Keep the checkout in place while the local plugin is installed.
+4. Select one of the models the harness advertises. No model aliases are
+   guessed and no model-list request generates an inference turn.
+
+The plugin reads the budget, subscription and key kind from Mistral's billing
+and whoami APIs. A Vibe key's Vibe budget limits the ACP provider; its API
+budget is informational. For a Studio key the API budget limits it instead.
+The existing direct Mistral provider always routes by its API budget and
+shows the Vibe budget as informational. Zero API allowance on Free is
+exhausted; a missing budget is unknown.
+
+## Behavior and boundaries
+
+- Chat Completions responses can be streamed or whole, with text, reasoning
+  and token counts reported by ACP. Magpie translates its other supported
+  conversation protocols to this provider's Chat Completions interface.
+- Each completed turn starts an isolated harness session with the supplied
+  conversation as context. The harness retains its own instructions and
+  policies; this does not offer identical system-role or sampling semantics
+  to a raw model API. `max_tokens` is passed to ACP's config option.
+- Client function tools are served to Vibe over token-authenticated loopback
+  HTTP MCP. Calls return as `tool_calls`; client results continue the same
+  running ACP prompt. Parallel calls may be delivered over successive client
+  steps. Return every outstanding tool result once and preserve the history.
+- Native file and terminal tools are excluded with an explicit tool
+  allowlist. A private temporary `VIBE_HOME`, home and empty working folder
+  prevent reading or editing the user's normal Vibe/project configuration.
+  ACP file, terminal and permission requests are refused. Client tools run
+  on the requesting client's side, under that client's permissions.
+- Images require inline base64 data URLs; remote URLs are refused. Automatic
+  or disabled tool choice is supported; forced tool choice is refused.
+- Cancellation terminates the harness process tree and removes its private
+  files. A tool turn expires after five minutes without results. An expired
+  turn, changed history, unavailable executable or refused model is an
+  explicit error, with no direct API fallback.
+- Sessions waiting for tool results are in memory: restarting the plugin host
+  loses them. Retry from before the outstanding tool call. Completed history
+  is replayed on the next turn; durable ACP session restoration is not included.
+- The subprocess and MCP tests run on macOS. Windows process-tree cleanup and
+  Linux behavior require real-platform validation.
+
+## Verification
+
+```sh
+node --test contrib/vibe-acp/bridge.test.js
+go test -tags nogui ./internal/provider ./internal/gateway -run TestMistral
+```
+
+The Node fixture starts a real subprocess, exercises JSON-RPC and HTTP MCP,
+and checks model discovery, stream/whole replies, repeated tool continuations,
+account and transcript isolation, cancellation, errors and cleanup. It never
+contacts Mistral or reads live credentials. These checks cannot verify billing.

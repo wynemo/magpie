@@ -1,13 +1,8 @@
 package provider
 
-// A Mistral Vibe plan (Pro, Student, Team: the plans that come with a
-// month of Vibe) is used through a key of the plan's, which spends the
-// plan's Vibe month before any pay as you go (mistral_plan.go). Mistral
-// lets that key be used in any software (its team on r/MistralAI,
-// "Using Vibe API key in other clients than Vibe": "You can use the Vibe
-// API key with third-party software!"). magpie gets one the way Mistral's
-// own Vibe CLI does at its browser sign-in (mistralai/mistral-vibe,
-// vibe/setup/auth/browser_sign_in.py and http_browser_sign_in_gateway.py):
+// A Mistral Vibe plan's browser sign-in returns a workspace key. Direct
+// use spends its API allowance; using the official Vibe harness over ACP
+// spends Vibe's allowance. The sign-in follows Mistral Vibe's PKCE flow:
 //
 //  1. POST console.mistral.ai/api/vibe/sign-in {code_challenge,
 //     code_challenge_method: S256} gives a process_id, the sign_in_url the

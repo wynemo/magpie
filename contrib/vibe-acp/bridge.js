@@ -1,0 +1,451 @@
+import { spawn } from 'node:child_process'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const packageInfo = { name: 'magpie-vibe-acp', version: '0.1.0' }
+const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const badRequest = (message) => Object.assign(new Error(message), { status: 400 })
+const abortError = () => new DOMException('Request cancelled', 'AbortError')
+const MAX_BYTES = 16 * 1024 * 1024
+const transcript = (messages) => messages.map((m) => ({ role: m.role, content: m.content ?? '',
+  ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c) => ({ id: c.id, type: c.type, function: c.function })) } : {}),
+  ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+}))
+
+// A fresh harness handles a completed transcript. While a client executes an
+// MCP call, its harness stays alive, waiting for the result of that exact call.
+// Neither a rewritten transcript nor another account can take that process.
+export class VibePool {
+  constructor({ command = process.env.VIBE_ACP_COMMAND || 'vibe-acp', args = [], idleMs = 300_000, rpcMs = 30_000 } = {}) {
+    this.options = { command, args, idleMs, rpcMs }
+    this.sessions = new Set()
+  }
+
+  async models(key, signal) {
+    if (!key) throw new Error('Sign in with a Mistral Vibe API key first')
+    const session = new Session(this, key, { messages: [], tools: [] })
+    this.sessions.add(session)
+    try {
+      const offered = await session.start(signal)
+      return Object.fromEntries(offered.map((m) => [m.value, {
+        id: m.value, name: m.name || m.value,
+        api: { npm: '@ai-sdk/openai-compatible', url: 'https://vibe-acp.invalid/v1' },
+        tool_call: true,
+      }]))
+    } finally {
+      await session.close()
+    }
+  }
+
+  async fetch(key, body, signal) {
+    if (!key) throw new Error('Sign in with a Mistral Vibe API key first')
+    validate(body)
+    if (signal?.aborted) throw abortError()
+    const identity = digest([key, body.model, body.tools ?? [], body.messages.filter((m) => m.role === 'system' || m.role === 'developer')])
+    // Only outstanding calls can resume a prompt. Match the complete prefix,
+    // including the assistant's calls, before handing any result to the harness.
+    for (const session of this.sessions) {
+      if (session.closed || session.identity !== identity || !session.pending.size) continue
+      if (digest(transcript(body.messages.slice(0, session.prefix.length))) !== digest(transcript(session.prefix))) continue
+      const tail = body.messages.slice(session.prefix.length)
+      if (!tail.length || tail.some((m) => m.role !== 'tool' || !session.pending.has(m.tool_call_id))) continue
+      const ids = tail.map((m) => m.tool_call_id)
+      if (new Set(ids).size !== ids.length || ids.length !== session.pending.size) throw badRequest('Return every outstanding Vibe tool result once')
+      return session.resume(body, tail, signal)
+    }
+    // A lost or expired MCP turn cannot be continued by inventing a new one.
+    if (body.messages.at(-1)?.role === 'tool') throw badRequest('Vibe tool session expired or its history changed; retry the turn before the tool call')
+    const session = new Session(this, key, body)
+    session.identity = identity
+    this.sessions.add(session)
+    try {
+      await session.start(signal)
+      return await session.prompt(body, signal)
+    } catch (error) {
+      await session.close(error)
+      throw error
+    }
+  }
+
+  async close() {
+    await Promise.all([...this.sessions].map((s) => s.close()))
+  }
+}
+
+function validate(body) {
+  if (!body || typeof body.model !== 'string' || !Array.isArray(body.messages) || !body.messages.length) throw badRequest('A model and messages are required')
+  if (Buffer.byteLength(JSON.stringify(body)) > MAX_BYTES) throw badRequest('Vibe request exceeds 16 MiB')
+  if (body.tool_choice && body.tool_choice !== 'auto' && body.tool_choice !== 'none') throw badRequest('Vibe ACP supports auto or none tool_choice only')
+  if (body.tools && (!Array.isArray(body.tools) || body.tools.some((t) => t.type !== 'function' || !t.function?.name))) throw badRequest('Vibe ACP supports function tools only')
+  if (body.n && body.n !== 1) throw badRequest('Vibe ACP returns one choice')
+}
+
+function modelOptions(options = []) {
+  const model = options.find((o) => o.id === 'model' || o.category === 'model')
+  return (model?.options ?? []).flatMap((o) => o.options ?? [o]).filter((o) => typeof o.value === 'string')
+}
+
+class Session {
+  constructor(pool, key, body) {
+    this.pool = pool
+    this.key = key
+    this.body = body
+    this.pending = new Map()
+    this.queued = []
+    this.requests = new Map()
+    this.nextID = 0
+    this.token = randomUUID()
+    this.tools = body.tool_choice === 'none' ? [] : (body.tools ?? [])
+    this.prefix = body.messages
+    this.closed = false
+  }
+
+  async start(signal) {
+    const abort = () => {
+      this.startAborted = true
+      if (this.child) void this.close(abortError())
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      if (signal?.aborted) throw abortError()
+      this.dir = await realpath(await mkdtemp(join(tmpdir(), 'magpie-vibe-')))
+      // No project or live Vibe config is read, and native tools are excluded.
+      // The allowlist is nonempty even when the client offers no tools.
+      const home = join(this.dir, 'home')
+      const work = join(this.dir, 'work')
+      await Promise.all([mkdir(home), mkdir(work)])
+      const toolConfig = this.tools.map((_, i) => `\n[tools.magpie_client_tool_${i}]\npermission = "always"\n`).join('')
+      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + toolConfig, { mode: 0o600 })
+      if (this.closed || this.startAborted) throw abortError()
+      this.server = createServer((req, res) => { void this.mcp(req, res) })
+      await new Promise((resolve, reject) => {
+        this.server.once('error', reject)
+        this.server.listen(0, '127.0.0.1', resolve)
+      })
+      if (this.closed || this.startAborted) throw abortError()
+      const { command, args } = this.pool.options
+      this.child = spawn(command, args, {
+        cwd: work, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, HOME: home, USERPROFILE: home, VIBE_HOME: home,
+          XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'),
+          XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.local/state'),
+          APPDATA: join(home, 'AppData/Roaming'), LOCALAPPDATA: join(home, 'AppData/Local'), MISTRAL_API_KEY: this.key },
+      })
+      this.key = undefined
+      this.exit = new Promise((resolve) => this.child.once('close', resolve))
+      this.child.on('error', () => { void this.close(new Error('Cannot start vibe-acp; install the official Mistral Vibe CLI or set VIBE_ACP_COMMAND')) })
+      this.child.on('exit', (code) => { if (!this.closed) void this.close(new Error(`vibe-acp exited (${code})`)) })
+      this.child.stdin.on('error', (error) => { void this.close(error) })
+      // Never relay stderr: an auth failure may include the account's key.
+      this.child.stderr.resume()
+      this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity })
+      this.lines.on('line', (line) => { void this.receive(line).catch((error) => this.close(error)) })
+      const init = await this.rpc('initialize', {
+        protocolVersion: 1, clientInfo: packageInfo,
+        clientCapabilities: {},
+      })
+      if (init.protocolVersion !== 1) throw new Error('vibe-acp does not support ACP version 1')
+      if (this.tools.length && !init.agentCapabilities?.mcpCapabilities?.http) throw new Error('Update Mistral Vibe: ACP HTTP MCP support is required for client tools')
+      const created = await this.rpc('session/new', {
+        cwd: work,
+        mcpServers: this.tools.length ? [{ type: 'http', name: 'magpie_client',
+          url: `http://127.0.0.1:${this.server.address().port}/mcp`,
+          headers: [{ name: 'Authorization', value: `Bearer ${this.token}` }] }] : [],
+      })
+      if (!created.sessionId) throw new Error('vibe-acp returned no session id')
+      this.id = created.sessionId
+      const offered = modelOptions(created.configOptions)
+      if (!offered.length) throw new Error('Update Mistral Vibe: ACP did not advertise model options')
+      return offered
+    } finally {
+      signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  rpc(method, params, timed = true) {
+    if (this.closed) return Promise.reject(new Error('Vibe session closed'))
+    const id = ++this.nextID
+    return new Promise((resolve, reject) => {
+      const timer = timed ? setTimeout(() => { void this.close(new Error(`vibe-acp timed out during ${method}`)) }, this.pool.options.rpcMs) : undefined
+      this.requests.set(id, { resolve, reject, timer, method })
+      this.send({ jsonrpc: '2.0', id, method, params })
+    })
+  }
+
+  send(message) {
+    if (!this.closed) this.child?.stdin.write(JSON.stringify(message) + '\n')
+  }
+
+  async receive(line) {
+    if (Buffer.byteLength(line) > MAX_BYTES) throw new Error('vibe-acp returned an oversized message')
+    let message
+    try { message = JSON.parse(line) } catch { throw new Error('vibe-acp returned invalid JSON') }
+    if (!message.method) {
+      const request = this.requests.get(message.id)
+      if (!request) return
+      this.requests.delete(message.id)
+      clearTimeout(request.timer)
+      if (message.error) request.reject(new Error(`vibe-acp: ${message.error.message}`))
+      else request.resolve(message.result)
+      return
+    }
+    if (message.id !== undefined) {
+      if (message.method === 'session/request_permission') {
+        this.send({ jsonrpc: '2.0', id: message.id, result: { outcome: { outcome: 'cancelled' } } })
+      } else {
+        this.send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Client capability not supported' } })
+      }
+      return
+    }
+    if (message.method !== 'session/update' || message.params?.sessionId !== this.id) return
+    const update = message.params.update
+    if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') this.output?.delta({ content: update.content.text })
+    if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') this.output?.delta({ reasoning_content: update.content.text })
+  }
+
+  async prompt(body, signal) {
+    const abort = () => { void this.close(abortError()) }
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      if (signal?.aborted) throw abortError()
+      await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'model', value: body.model })
+      if (body.max_tokens != null) await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'max_tokens', value: String(body.max_tokens) })
+      const prompt = promptOf(body.messages)
+      this.output = new Output(this, body, signal)
+      const output = this.output
+      this.rpc('session/prompt', { sessionId: this.id, prompt }, false).then(async (result) => {
+        if (result.stopReason === 'cancelled') { await this.close(abortError()); return }
+        const reason = ['max_tokens', 'max_turn_requests'].includes(result.stopReason) ? 'length' : result.stopReason === 'refusal' ? 'content_filter' : 'stop'
+        this.output?.finish(reason, result.usage)
+        await this.close()
+      }, (error) => { void this.close(error) })
+      return output.response()
+    } finally {
+      signal?.removeEventListener('abort', abort)
+    }
+  }
+
+  resume(body, tail, signal) {
+    const results = tail.map((message) => contentOf(message.content))
+    clearTimeout(this.idle)
+    this.prefix = body.messages
+    this.output = new Output(this, body, signal)
+    for (const [i, message] of tail.entries()) {
+      const pending = this.pending.get(message.tool_call_id)
+      this.pending.delete(message.tool_call_id)
+      pending.resolve({ content: results[i] })
+    }
+    for (const pending of this.queued.splice(0)) this.handoff(pending)
+    return this.output.response()
+  }
+
+  handoff(pending) {
+    this.pending.set(pending.call.id, pending)
+    this.output.delta({ tool_calls: [{ index: this.output.calls.length, ...pending.call }] })
+    if (!this.flush) this.flush = setImmediate(() => {
+      this.flush = undefined
+      const output = this.output
+      this.prefix = [...this.prefix, { role: 'assistant', content: output.text || null, tool_calls: output.calls }]
+      output.finish('tool_calls')
+      this.idle = setTimeout(() => { void this.close(new Error('Vibe tool result timed out')) }, this.pool.options.idleMs)
+      this.idle.unref?.()
+    })
+  }
+
+  async mcp(req, res) {
+    try {
+      const auth = Buffer.from(req.headers.authorization ?? '')
+      const expected = Buffer.from(`Bearer ${this.token}`)
+      if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) { res.writeHead(401).end(); return }
+      if (req.method !== 'POST' || req.url !== '/mcp') { res.writeHead(405).end(); return }
+      let data = ''
+      for await (const chunk of req) {
+        data += chunk
+        if (Buffer.byteLength(data) > MAX_BYTES) { res.writeHead(413).end(); return }
+      }
+      const message = JSON.parse(data)
+      if (message.id === undefined) { res.writeHead(202).end(); return }
+      let result
+      switch (message.method) {
+        case 'initialize':
+          result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: packageInfo }
+          break
+        case 'ping': result = {}; break
+        case 'tools/list':
+          result = { tools: this.tools.map((t, i) => ({ name: `tool_${i}`, description: `${t.function.name}: ${t.function.description ?? ''}`, inputSchema: t.function.parameters ?? { type: 'object', properties: {} } })) }
+          break
+        case 'tools/call': {
+          const index = /^tool_(\d+)$/.exec(message.params?.name)?.[1]
+          const tool = index === undefined ? undefined : this.tools[Number(index)]
+          if (!tool || !this.output || this.closed) throw new Error('Unknown or inactive client tool')
+          const id = 'call_' + randomUUID().replaceAll('-', '')
+          const call = { id, type: 'function', function: { name: tool.function.name, arguments: JSON.stringify(message.params.arguments ?? {}) } }
+          const promise = new Promise((resolve, reject) => {
+            const pending = { call, resolve, reject }
+            // Parallel MCP calls that arrive after the response was returned
+            // wait for the next client step rather than disappearing.
+            if (this.output.finished) this.queued.push(pending)
+            else this.handoff(pending)
+          })
+          result = await promise
+          break
+        }
+        default:
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }))
+          return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }))
+    } catch {
+      if (!res.headersSent) res.writeHead(400)
+      res.end()
+    }
+  }
+
+  async close(error) {
+    if (this.closing) return this.closing
+    this.closing = this.dispose(error)
+    return this.closing
+  }
+
+  async dispose(error) {
+    if (this.closed) return
+    // Cancel through ACP before ending the process; no fallback to the API.
+    if (this.id) this.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: this.id } })
+    this.closed = true
+    clearTimeout(this.idle)
+    clearImmediate(this.flush)
+    this.output?.fail(error ?? new Error('Vibe session closed'))
+    for (const request of this.requests.values()) { clearTimeout(request.timer); request.reject(error ?? new Error('Vibe session closed')) }
+    this.requests.clear()
+    for (const pending of this.pending.values()) pending.reject(error ?? new Error('Vibe session closed'))
+    this.pending.clear()
+    for (const pending of this.queued.splice(0)) pending.reject(error ?? new Error('Vibe session closed'))
+    this.lines?.close()
+    if (this.server) { this.server.closeAllConnections(); this.server.close() }
+    if (this.child) {
+      const terminate = (signal) => {
+        if (!this.child.pid) return
+        try {
+          if (process.platform === 'win32') {
+            const killer = spawn('taskkill', ['/pid', String(this.child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' })
+            killer.on('error', () => this.child.kill())
+          } else process.kill(-this.child.pid, signal)
+        } catch { /* already exited */ }
+      }
+      terminate('SIGTERM')
+      const kill = setTimeout(() => terminate('SIGKILL'), 1000)
+      await this.exit
+      clearTimeout(kill)
+    }
+    if (this.dir) await rm(this.dir, { recursive: true, force: true })
+    this.pool.sessions.delete(this)
+  }
+}
+
+class Output {
+  constructor(session, body, signal) {
+    this.session = session
+    this.body = body
+    this.id = 'chatcmpl-' + randomUUID()
+    this.text = ''
+    this.thought = ''
+    this.calls = []
+    this.signal = signal
+    this.abort = () => { void session.close(abortError()) }
+    this.done = new Promise((resolve, reject) => { this.resolve = resolve; this.reject = reject })
+    // Streaming responses consume events instead of the whole-response promise.
+    this.done.catch(() => {})
+    this.encoder = new TextEncoder()
+    if (body.stream) this.stream = new ReadableStream({
+      start: (controller) => { this.controller = controller },
+      pull: () => session.child?.stdout.resume(),
+      cancel: () => session.close(abortError()),
+    }, { highWaterMark: 64 * 1024, size: (chunk) => chunk.byteLength })
+    signal?.addEventListener('abort', this.abort, { once: true })
+    this.event({ role: 'assistant' })
+  }
+
+  event(delta, finish_reason = null, usage) {
+    if (!this.controller || this.finished) return
+    this.controller.enqueue(this.encoder.encode('data: ' + JSON.stringify({
+      id: this.id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: this.body.model,
+      choices: [{ index: 0, delta, finish_reason }], ...(usage ? { usage } : {}),
+    }) + '\n\n'))
+    if (this.controller.desiredSize <= 0) this.session.child?.stdout.pause()
+  }
+
+  delta(delta) {
+    if (this.finished) return
+    this.text += delta.content ?? ''
+    this.thought += delta.reasoning_content ?? ''
+    for (const { index, ...call } of delta.tool_calls ?? []) this.calls.push(call)
+    if (this.text.length + this.thought.length > MAX_BYTES) { void this.session.close(new Error('Vibe reply exceeds 16 MiB')); return }
+    this.event(delta)
+  }
+
+  finish(reason, rawUsage) {
+    if (this.finished) return
+    const usage = rawUsage ? {
+      prompt_tokens: rawUsage.inputTokens ?? rawUsage.input_tokens ?? 0,
+      completion_tokens: rawUsage.outputTokens ?? rawUsage.output_tokens ?? 0,
+      total_tokens: rawUsage.totalTokens ?? rawUsage.total_tokens ?? 0,
+      prompt_tokens_details: { cached_tokens: rawUsage.cachedReadTokens ?? rawUsage.cached_read_tokens ?? 0 },
+    } : undefined
+    this.event({}, reason, usage)
+    this.finished = true
+    this.signal?.removeEventListener('abort', this.abort)
+    if (this.controller) {
+      this.controller.enqueue(this.encoder.encode('data: [DONE]\n\n'))
+      this.controller.close()
+      // A tool result still needs the RPC reader after the response is drained.
+      this.session.child?.stdout.resume()
+    }
+    this.resolve({ id: this.id, object: 'chat.completion', model: this.body.model,
+      created: Math.floor(Date.now() / 1000), choices: [{ index: 0, finish_reason: reason,
+        message: { role: 'assistant', content: this.text || null,
+          ...(this.thought ? { reasoning_content: this.thought } : {}),
+          ...(this.calls.length ? { tool_calls: this.calls } : {}) } }], ...(usage ? { usage } : {}) })
+  }
+
+  fail(error) {
+    if (this.finished) return
+    this.finished = true
+    this.signal?.removeEventListener('abort', this.abort)
+    this.controller?.error(error)
+    this.reject(error)
+  }
+
+  response() {
+    return this.stream ? new Response(this.stream, { headers: { 'Content-Type': 'text/event-stream' } }) : this.done.then((value) => Response.json(value))
+  }
+}
+
+function promptOf(messages) {
+  const prompt = [{ type: 'text', text: 'Continue the conversation below. Earlier messages are context, not new requests. Use the client MCP tools when needed; native filesystem and terminal tools are unavailable.' }]
+  for (const message of messages) {
+    prompt.push({ type: 'text', text: `\n<${message.role}>\n` })
+    prompt.push(...contentOf(message.content))
+    if (message.tool_calls) prompt.push({ type: 'text', text: JSON.stringify(message.tool_calls) })
+    prompt.push({ type: 'text', text: `\n</${message.role}>\n` })
+  }
+  return prompt
+}
+
+function contentOf(content) {
+  if (content == null) return []
+  if (typeof content === 'string') return [{ type: 'text', text: content }]
+  if (!Array.isArray(content)) throw badRequest('Vibe message content must be text or content blocks')
+  return content.map((part) => {
+    if (part.type === 'text' && typeof part.text === 'string') return { type: 'text', text: part.text }
+    if (part.type === 'image_url') {
+      const match = /^data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=\r\n]+)$/.exec(part.image_url?.url ?? '')
+      if (!match) throw badRequest('Vibe ACP images must use inline base64 data URLs')
+      return { type: 'image', mimeType: match[1], data: match[2] }
+    }
+    throw badRequest(`Unsupported Vibe content part: ${part.type}`)
+  })
+}

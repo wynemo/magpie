@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { access } from 'node:fs/promises'
+import { VibePool } from './bridge.js'
+import VibeACP from './index.js'
+
+function pool(t, options = {}) {
+  const pool = new VibePool({ command: process.execPath, args: [fileURLToPath(new URL('./fake-acp.js', import.meta.url))], ...options })
+  t.after(() => pool.close())
+  return pool
+}
+const body = (stream = false) => ({ model: 'devstral', messages: [{ role: 'system', content: 'Be concise' }, { role: 'user', content: 'Hello' }], stream })
+const tool = { type: 'function', function: { name: 'Read', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }
+
+test('discovers only harness models and releases the process', async (t) => {
+  const p = pool(t)
+  const models = await p.models('key')
+  assert.deepEqual(Object.keys(models), ['devstral'])
+  assert.equal(p.sessions.size, 0)
+})
+
+test('whole and streamed replies include thought and real usage', async (t) => {
+  for (const stream of [false, true]) {
+    const p = pool(t)
+    const response = await p.fetch('key', body(stream))
+    if (stream) {
+      assert.match(response.headers.get('content-type'), /event-stream/)
+      const text = await response.text()
+      assert.match(text, /"content":"Hello"/)
+      assert.match(text, /"reasoning_content":"Thinking"/)
+      assert.match(text, /"prompt_tokens":12/)
+      assert.match(text, /data: \[DONE\]/)
+    } else {
+      const value = await response.json()
+      assert.equal(value.choices[0].message.content, 'Hello')
+      assert.equal(value.usage.prompt_tokens_details.cached_tokens, 2)
+    }
+  }
+})
+
+test('two client tool rounds resume one official prompt; accounts and edited history stay apart', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  for (let i = 0; i < 2; i++) {
+    const response = await p.fetch('first-key', request)
+    const value = await response.json()
+    assert.equal(value.choices[0].finish_reason, 'tool_calls')
+    const message = value.choices[0].message
+    assert.equal(message.tool_calls[0].function.name, 'Read')
+    assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { path: `file-${i}` })
+    request.messages.push(message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: `result-${i}` })
+    await assert.rejects(p.fetch('other-key', request), /expired or its history changed/)
+    const edited = structuredClone(request)
+    edited.messages[1].content = 'Edited'
+    await assert.rejects(p.fetch('first-key', edited), /expired or its history changed/)
+  }
+  const value = await (await p.fetch('first-key', request)).json()
+  assert.equal(value.choices[0].message.content, 'Hello:result-0:result-1')
+})
+
+test('abort and stream reader cancellation kill the harness and remove private config', async (t) => {
+  for (const readerCancel of [false, true]) {
+    const p = pool(t)
+    const controller = new AbortController()
+    const request = body(true)
+    request.messages[1].content = 'hang'
+    const response = await p.fetch('key', request, controller.signal)
+    const session = [...p.sessions][0]
+    const dir = session.dir
+    const reader = response.body.getReader()
+    await reader.read()
+    if (readerCancel) await reader.cancel()
+    else { controller.abort(); await session.close() }
+    assert.equal(p.sessions.size, 0)
+    await assert.rejects(access(dir))
+  }
+})
+
+test('expired client tool calls cannot silently replay or fall back to API', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  const value = await (await p.fetch('key', request)).json()
+  request.messages.push(value.choices[0].message, { role: 'tool', tool_call_id: value.choices[0].message.tool_calls[0].id, content: 'result' })
+  await p.close()
+  await assert.rejects(p.fetch('key', request), /expired/)
+})
+
+test('parallel MCP calls survive across client steps', async (t) => {
+  const p = pool(t)
+  const request = { ...body(), tools: [tool] }
+  request.messages[1].content = 'parallel'
+  const seen = new Set()
+  for (let step = 0; step < 4; step++) {
+    const value = await (await p.fetch('key', request)).json()
+    const message = value.choices[0].message
+    if (value.choices[0].finish_reason === 'stop') {
+      assert.equal(seen.size, 3)
+      assert.equal(message.content, 'Hello:file-0:file-1:file-2')
+      return
+    }
+    request.messages.push(message)
+    for (const call of message.tool_calls) {
+      assert.ok(!seen.has(call.id), 'a tool call is delivered once')
+      seen.add(call.id)
+      request.messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.parse(call.function.arguments).path })
+    }
+  }
+  assert.fail('parallel tools did not finish')
+})
+
+test('cancellation during startup cleans a partially created home', async (t) => {
+  const p = pool(t)
+  const controller = new AbortController()
+  const listing = p.models('key', controller.signal)
+  controller.abort()
+  await assert.rejects(listing, /cancel/i)
+  assert.equal(p.sessions.size, 0)
+})
+
+test('cancellation while selecting a model does not wait for the RPC deadline', async (t) => {
+  const p = pool(t)
+  const controller = new AbortController()
+  const request = p.fetch('key', { ...body(), model: 'config-hang' }, controller.signal)
+  while (![...p.sessions].some((s) => [...s.requests.values()].some((r) => r.method === 'session/set_config_option'))) {
+    await new Promise(setImmediate)
+  }
+  controller.abort()
+  await assert.rejects(request, /cancel/i)
+  assert.equal(p.sessions.size, 0)
+})
+
+test('missing executable, unsupported model, remote image and forced tools fail explicitly', async (t) => {
+  const p = pool(t)
+  await assert.rejects(p.fetch('key', { ...body(), model: 'missing' }), /Model not offered/)
+  await assert.rejects(p.fetch('key', { ...body(), tool_choice: 'required' }), /tool_choice/)
+  const image = body()
+  image.messages[1].content = [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }]
+  await assert.rejects(p.fetch('key', image), /inline base64/)
+  const missing = pool(t, { command: '/does-not-exist/vibe-acp', args: [] })
+  await assert.rejects(missing.models('key'), /Cannot start vibe-acp/)
+})
+
+test('plugin advertises a local fetch and requires no direct Mistral inference', async () => {
+  const plugin = await VibeACP()
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.equal(cfg.provider['vibe-acp'].npm, '@ai-sdk/openai-compatible')
+  assert.equal(plugin.provider.id, 'vibe-acp')
+  assert.equal(typeof plugin.provider.models, 'function')
+  const loader = await plugin.auth.loader(async () => ({ type: 'api', key: 'test' }))
+  assert.equal((await loader.fetch('https://vibe-acp.invalid/v1/embeddings')).status, 400)
+})
+
+test('ACP quota uses Vibe for chat keys and API for Studio; zero API is exhausted', async (t) => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  let kind = 'chat'
+  globalThis.fetch = async (url, init) => {
+    assert.equal(init.headers.Authorization, 'Bearer test-key')
+    if (url.endsWith('/whoami')) return Response.json({ plan_type: kind })
+    if (url.endsWith('/subscription')) return Response.json({ plan_name: 'EDU', payg_enabled: false, vibe_payg_enabled: true })
+    assert.ok(url.endsWith('/budget'), 'quota reader must never request inference')
+    return Response.json({ vibe_budget: { initial_budget: 150, usage_percentage: 40, payg_enabled: false }, api_budget: { initial_budget: 0 } })
+  }
+  const plugin = await VibeACP()
+  let usage = await plugin.auth.usage(async () => ({ key: 'test-key' }))
+  assert.equal(usage.plan, 'Student')
+  assert.equal(usage.windows[0].aside, false)
+  assert.equal(usage.windows[0].used, 40)
+  assert.equal(usage.windows[1].aside, true)
+  kind = 'api'
+  usage = await plugin.auth.usage(async () => ({ key: 'test-key' }))
+  assert.equal(usage.windows[0].aside, true)
+  assert.equal(usage.windows[1].aside, false)
+  assert.equal(usage.windows[1].used, 100)
+})

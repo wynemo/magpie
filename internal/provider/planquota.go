@@ -71,8 +71,8 @@ func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 			// gets no card
 			return planQuotaSource{ollamaBalanceURL, true, readOllamaPlan, false}, true
 		case "api.mistral.ai":
-			// a Le Chat plan's Vibe key is told its month of Vibe
-			// (mistral_plan.go); a key with no Vibe budget gets no card
+			// Direct requests spend API allowance; a Le Chat key's Vibe
+			// budget is also displayed, apart from routing (mistral_plan.go).
 			return planQuotaSource{mistralBudgetURL, true, readMistralPlan, false}, true
 		}
 	}
@@ -969,6 +969,9 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 	out := []SubscriptionQuota{}
 	for i, q := range got {
 		if q != nil {
+			if jobs[i].src.url == mistralBudgetURL {
+				q.Windows = mistralDirectWindows(q.Windows)
+			}
 			// Set this after keepReading, which can restore a card from disk.
 			q.glmPlan = strings.HasSuffix(jobs[i].src.url, "/api/monitor/usage/quota/limit")
 			out = append(out, *q)

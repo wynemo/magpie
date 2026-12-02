@@ -381,6 +381,11 @@ func keyCardTag(p Provider) string {
 // keyAllowanceOf is the allowance routing goes by from ws, p's key's
 // windows read at now: each counts the models that draw on it (paidOnly).
 func keyAllowanceOf(p Provider, ws []QuotaWindow, now time.Time) Allowance {
+	if p.Account == nil && !p.IsPlugin() && !sub2APIKeyLimits(p) {
+		if src, ok := planQuotaSourceOf(p); ok && src.url == mistralBudgetURL {
+			ws = mistralDirectWindows(ws)
+		}
+	}
 	return allowanceOf(p.paidOnly(ws), now)
 }
 

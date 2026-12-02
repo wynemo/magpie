@@ -241,5 +241,5 @@ func (p Provider) tested(ctx context.Context, sent, url, body string) (context.C
 	if strings.HasSuffix(url, "/embeddings") || strings.HasSuffix(url, "/rerank") {
 		return ctx, []byte(body)
 	}
-	return ctx, p.Prepare(p.VibeAttributed(ctx, url, p.WithExtraBody([]byte(body), c)))
+	return ctx, p.Prepare(p.WithExtraBody([]byte(body), c))
 }
