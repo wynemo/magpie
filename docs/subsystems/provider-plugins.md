@@ -605,12 +605,14 @@ completed turn closes the process; a later conversation turn replays the
 provided transcript as ACP prompt context. This is an adapter to a harness,
 not an API sampler: the harness retains its own system instructions and
 policies. Forced tool choice is refused. Stream cancellation sends ACP
-cancel, terminates the process tree and removes the private directory;
+cancel, terminates the process tree and removes the private directory, making
+Vibe's immutable package directories writable without following symlinks;
 abandoned tool turns expire after five minutes.
 
 Offline verification: `node --test contrib/vibe-acp/bridge.test.js` exercises
 real subprocesses and loopback MCP. The fixture checks the handshake identity,
 private config, model selection, streamed and whole replies, repeated tool
-continuations, account/history isolation and process cleanup. Billing and
-compatibility with a real signed-in Vibe harness still require a real-account
-check; the fixture cannot establish which allowance Mistral actually charges.
+continuations, account/history isolation and process cleanup. A real signed-in Vibe 3.1.5
+harness on macOS also listed its models and answered a short completion
+through the running gateway. Tool continuations remain covered by the offline
+fixture; before/after billing readings have not been verified.

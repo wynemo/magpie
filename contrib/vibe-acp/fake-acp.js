@@ -1,7 +1,7 @@
 // Offline ACP fixture. It makes HTTP requests only to the bridge's loopback MCP.
 import assert from 'node:assert/strict'
 import { createInterface } from 'node:readline'
-import { readFile } from 'node:fs/promises'
+import { readFile, mkdir, writeFile, chmod } from 'node:fs/promises'
 
 const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
 const reply = (id, result) => send({ id, result })
@@ -33,6 +33,12 @@ async function receive(message) {
       assert.match(config, /outside_workdir = "deny"/)
       if (message.params.mcpServers.length) assert.match(config, /\[tools.magpie_client_tool_0\]\npermission = "always"/)
       assert.ok(process.env.MISTRAL_API_KEY)
+      // Vibe 3.1.5 installs immutable plugin-package directories in its
+      // private home (mode 0500). They must be made writable for removal.
+      const packageDir = process.env.VIBE_HOME + '/logs/session/plugins/packages/fixture'
+      await mkdir(packageDir, { recursive: true })
+      await writeFile(packageDir + '/plugin.json', '{}')
+      await chmod(packageDir, 0o500)
       server = message.params.mcpServers[0]
       if (server) {
         const init = await mcp('initialize')

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, realpath, chmod, lstat, readdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -340,9 +340,27 @@ class Session {
       const kill = setTimeout(() => terminate('SIGKILL'), 1000)
       await this.exit
       clearTimeout(kill)
+      // The ACP parent can exit while harness workers still flush files.
+      // End the rest of this private process group before deleting its home.
+      if (process.platform !== 'win32') terminate('SIGKILL')
     }
-    if (this.dir) await rm(this.dir, { recursive: true, force: true })
+    if (this.dir) {
+      await writableDirectories(this.dir)
+      await rm(this.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
     this.pool.sessions.delete(this)
+  }
+}
+
+// Official Vibe installs immutable plugin packages (directory mode 0500).
+// Only directories inside this private home are changed; symlinks are not
+// followed and the user's normal Vibe installation is never visited.
+async function writableDirectories(dir) {
+  const info = await lstat(dir).catch((error) => { if (error.code !== 'ENOENT') throw error })
+  if (!info?.isDirectory()) return
+  await chmod(dir, info.mode | 0o700)
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) await writableDirectories(join(dir, entry.name))
   }
 }
 

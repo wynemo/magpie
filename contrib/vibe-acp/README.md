@@ -6,9 +6,9 @@ add `metadata.call_source`. [Mistral's billing policy](https://docs.mistral.ai/a
 harness (including ACP) to Vibe's allowance; direct Magpie API calls spend
 the separate API allowance from 2026-12-01.
 
-The bridge is implemented and tested with an offline ACP fixture. A real
-signed-in Vibe run and before/after billing readings have **not** been verified.
-Use a separate test account to establish compatibility before relying on it.
+The bridge is tested with an offline ACP fixture and a real signed-in Vibe
+3.1.5 harness on macOS. Model discovery and a short completion succeeded.
+Before/after billing readings have **not** been verified.
 
 ## Setup
 
