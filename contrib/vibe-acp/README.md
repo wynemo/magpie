@@ -60,6 +60,12 @@ policy and Mistral's request permissions still apply.
 - Official Vibe 3.1.5 omits `mcpCapabilities` from its ACP handshake despite
   supporting HTTP MCP. The adapter permits that exact known version and
   identity; an explicit `http: false` is still refused.
+- Sessions with client tools select Vibe's `auto-approve` policy in both
+  private config and ACP's `mode` option, the ACP equivalent of `--yolo`.
+  Pi still owns execution and its own approvals. Tools receive explicit
+  `client_<name>_<index>` MCP aliases, with a name mapping in the prompt,
+  so names such as `read_file` and `bash` resolve to client tools rather
+  than Vibe's disabled same-named native builtins.
 - Client function tools are served to Vibe over token-authenticated loopback
   HTTP MCP. Calls return as `tool_calls`; client results continue the same
   running ACP prompt. Parallel calls may be delivered over successive client

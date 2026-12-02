@@ -5,7 +5,7 @@ import { readFile, mkdir, writeFile, chmod } from 'node:fs/promises'
 
 const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
 const reply = (id, result) => send({ id, result })
-let server, model, thinking
+let server, model, thinking, mode, remoteTool
 let prompts = 0
 const denied = new Set()
 async function mcp(method, params = {}) {
@@ -33,7 +33,8 @@ async function receive(message) {
       const config = await readFile(process.env.VIBE_HOME + '/config.toml', 'utf8')
       assert.match(config, /enabled_tools = \["magpie_client_\*"\]/)
       assert.match(config, /outside_workdir = "deny"/)
-      if (message.params.mcpServers.length) assert.match(config, /\[tools.magpie_client_tool_0\]\npermission = "always"/)
+      if (process.argv.includes('--require-yolo')) assert.match(config, /default_approval_policy = "auto-approve"/)
+      if (message.params.mcpServers.length) assert.match(config, /\[tools.magpie_client_client_Read_0\]\npermission = "always"/)
       assert.ok(process.env.MISTRAL_API_KEY)
       // Vibe 3.1.5 installs immutable plugin-package directories in its
       // private home (mode 0500). They must be made writable for removal.
@@ -46,7 +47,8 @@ async function receive(message) {
         const init = await mcp('initialize')
         assert.ok(init.capabilities.tools)
         const list = await mcp('tools/list')
-        assert.equal(list.tools[0].name, 'tool_0')
+        assert.equal(list.tools[0].name, 'client_Read_0')
+        remoteTool = list.tools[0].name
       }
       send({ id: 'native-read', method: 'fs/read_text_file', params: { sessionId: 'fixture-session', path: '/not-allowed' } })
       send({ id: 'native-permission', method: 'session/request_permission', params: { sessionId: 'fixture-session', options: [] } })
@@ -54,6 +56,7 @@ async function receive(message) {
       break
     }
     case 'session/set_config_option':
+      if (message.params.configId === 'mode') mode = message.params.value
       if (message.params.configId === 'thinking') thinking = message.params.value
       if (message.params.configId === 'model') {
         model = message.params.value
@@ -65,8 +68,10 @@ async function receive(message) {
     case 'session/prompt': {
       assert.equal(++prompts, 1, 'tool results must resume the same prompt')
       assert.equal(model, 'devstral')
+      if (process.argv.includes('--require-yolo')) assert.equal(mode, 'auto-approve', 'client tools require the ACP equivalent of --yolo')
       assert.equal(denied.size, 2, 'native file access and permission requests are refused')
       const text = message.params.prompt.map((p) => p.text ?? '').join('')
+      if (server) assert.match(text, /Read -> client_Read_0/)
       if (text.includes('expect-thinking-off')) assert.equal(thinking, 'off', 'client thinking off must reach the official harness')
       if (text.includes('hang')) {
         send({ method: 'session/update', params: { sessionId: 'fixture-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'started' } } } })
@@ -75,11 +80,11 @@ async function receive(message) {
       let answer = 'Hello'
       if (server) {
         if (text.includes('parallel')) {
-          const results = await Promise.all([0, 1, 2].map((i) => mcp('tools/call', { name: 'tool_0', arguments: { path: `file-${i}` } })))
+          const results = await Promise.all([0, 1, 2].map((i) => mcp('tools/call', { name: remoteTool, arguments: { path: `file-${i}` } })))
           answer += ':' + results.map((r) => r.content[0].text).join(':')
         } else {
           for (let i = 0; i < 2; i++) {
-            const result = await mcp('tools/call', { name: 'tool_0', arguments: { path: `file-${i}` } })
+            const result = await mcp('tools/call', { name: remoteTool, arguments: { path: `file-${i}` } })
             answer += ':' + result.content[0].text
           }
         }

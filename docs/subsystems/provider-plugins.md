@@ -598,7 +598,13 @@ an unsupported model fails the request;
 it never falls back to direct inference and never adds attribution metadata.
 
 [`bridge.js`](../../contrib/vibe-acp/bridge.js) owns the ACP process and a
-loopback, token-authenticated HTTP MCP server. Official Vibe 3.1.5 accepts
+loopback, token-authenticated HTTP MCP server. A session with client tools
+selects `auto-approve` in private config and ACP's `mode` option, the equivalent
+of Vibe's `--yolo`. The tools have distinct `client_<name>_<index>` MCP aliases;
+`promptOf` maps the client's original names to them so native `read_file` or
+`bash` builtins, which remain denied, do not shadow client tools. Replies to
+the client retain its original function names and execution stays with it.
+Official Vibe 3.1.5 accepts
 HTTP MCP but omits its handshake capability; that exact agent identity and
 version is allowed when the capability is absent, never when explicitly false.
 Client reasoning effort is applied through ACP's `thinking` config option

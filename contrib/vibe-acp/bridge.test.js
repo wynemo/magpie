@@ -123,6 +123,12 @@ test('official Vibe 3.1.5 accepts HTTP MCP despite omitting its capability', asy
   assert.equal(value.choices[0].message.tool_calls[0].function.name, 'Read')
 })
 
+test('client MCP tools run under the official ACP auto-approve policy', async (t) => {
+  const p = pool(t, { args: [fileURLToPath(new URL('./fake-acp.js', import.meta.url)), '--require-yolo'] })
+  const value = await (await p.fetch('key', { ...body(), tools: [tool] })).json()
+  assert.equal(value.choices[0].finish_reason, 'tool_calls')
+})
+
 test('gateway JSON field order does not expire a pending client tool turn', async (t) => {
   const p = pool(t)
   const request = { ...body(), tools: [tool] }

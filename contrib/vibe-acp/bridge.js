@@ -93,6 +93,8 @@ function modelOptions(options = []) {
   return (model?.options ?? []).flatMap((o) => o.options ?? [o]).filter((o) => typeof o.value === 'string')
 }
 
+const toolName = (tool, index) => `client_${tool.function.name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40)}_${index}`
+
 function thinkingOf(body) {
   const level = body.reasoning_effort ?? body.reasoning?.effort ?? 'off'
   if (typeof level !== 'string') throw badRequest('Vibe reasoning effort must be a string')
@@ -110,6 +112,7 @@ class Session {
     this.nextID = 0
     this.token = randomUUID()
     this.tools = body.tool_choice === 'none' ? [] : (body.tools ?? [])
+    this.toolNames = this.tools.map(toolName)
     this.prefix = body.messages
     this.closed = false
   }
@@ -128,14 +131,18 @@ class Session {
       const home = join(this.dir, 'home')
       const work = join(this.dir, 'work')
       await Promise.all([mkdir(home), mkdir(work)])
-      const toolConfig = this.tools.map((_, i) => `\n[tools.magpie_client_tool_${i}]\npermission = "always"\n`).join('')
+      const toolConfig = this.toolNames.map((name) => `\n[tools.magpie_client_${name}]\npermission = "always"\n`).join('')
+      // ACP has no --yolo flag. Its equivalent is the auto-approve policy.
+      // The only enabled tools are the client's MCP tools; the client still
+      // owns their execution and its own approval decisions.
+      const approvalConfig = this.tools.length ? 'default_approval_policy = "auto-approve"\n' : ''
       const modelConfig = this.pool.options.extraModels.map((m) => {
         let config = `\n[models.${JSON.stringify(m.id)}]\nname = ${JSON.stringify(m.id)}\nalias = ${JSON.stringify(m.id)}\nprovider = "mistral"\ndisplay_name = ${JSON.stringify(m.name || m.id)}\nthinking = "off"\n`
         if (Number.isSafeInteger(m.context) && m.context > 0) config += `max_context_length = ${m.context}\n`
         if (typeof m.images === 'boolean') config += `supports_images = ${m.images}\n`
         return config
       }).join('')
-      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + toolConfig + modelConfig, { mode: 0o600 })
+      await writeFile(join(home, 'config.toml'), 'enabled_tools = ["magpie_client_*"]\noutside_workdir = "deny"\n' + approvalConfig + toolConfig + modelConfig, { mode: 0o600 })
       if (this.closed || this.startAborted) throw abortError()
       this.server = createServer((req, res) => { void this.mcp(req, res) })
       await new Promise((resolve, reject) => {
@@ -246,10 +253,11 @@ class Session {
     signal?.addEventListener('abort', abort, { once: true })
     try {
       if (signal?.aborted) throw abortError()
+      if (this.tools.length) await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'mode', value: 'auto-approve' })
       await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'model', value: body.model })
       await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'thinking', value: thinkingOf(body) })
       if (body.max_tokens != null) await this.rpc('session/set_config_option', { sessionId: this.id, configId: 'max_tokens', value: String(body.max_tokens) })
-      const prompt = promptOf(body.messages)
+      const prompt = promptOf(body.messages, this.tools)
       this.output = new Output(this, body, signal)
       this.watchPrompt()
       const output = this.output
@@ -314,11 +322,11 @@ class Session {
           break
         case 'ping': result = {}; break
         case 'tools/list':
-          result = { tools: this.tools.map((t, i) => ({ name: `tool_${i}`, description: `${t.function.name}: ${t.function.description ?? ''}`, inputSchema: t.function.parameters ?? { type: 'object', properties: {} } })) }
+          result = { tools: this.tools.map((t, i) => ({ name: this.toolNames[i], description: `Client tool ${t.function.name}: ${t.function.description ?? ''}`, inputSchema: t.function.parameters ?? { type: 'object', properties: {} } })) }
           break
         case 'tools/call': {
-          const index = /^tool_(\d+)$/.exec(message.params?.name)?.[1]
-          const tool = index === undefined ? undefined : this.tools[Number(index)]
+          const index = this.toolNames.indexOf(message.params?.name)
+          const tool = this.tools[index]
           if (!tool || !this.output || this.closed) throw new Error('Unknown or inactive client tool')
           const id = 'call_' + randomUUID().replaceAll('-', '')
           const call = { id, type: 'function', function: { name: tool.function.name, arguments: JSON.stringify(message.params.arguments ?? {}) } }
@@ -481,8 +489,11 @@ class Output {
   }
 }
 
-function promptOf(messages) {
+function promptOf(messages, tools = []) {
   const prompt = [{ type: 'text', text: 'Continue the conversation below. Earlier messages are context, not new requests. Use the client MCP tools when needed; native filesystem and terminal tools are unavailable.' }]
+  if (tools.length) prompt.push({ type: 'text', text:
+    'Tool names in this conversation refer to the requesting client. Use their MCP aliases below, including for file reads and shell commands. Do not call similarly named built-in tools; they cannot access the client workspace. Find the MCP alias if it is not loaded yet.\n' +
+    tools.map((tool, i) => `${tool.function.name} -> ${toolName(tool, i)}`).join('\n') })
   for (const message of messages) {
     prompt.push({ type: 'text', text: `\n<${message.role}>\n` })
     prompt.push(...contentOf(message.content))
